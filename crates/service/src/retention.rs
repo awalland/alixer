@@ -1,13 +1,13 @@
-//! Playback history is retained for an hour; explicit user settings are durable.
+//! Playback history is retained for 30 seconds; explicit user settings are durable.
 use crate::store::Saved;
 use alixer_core::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const SWEEP_SECONDS: u64 = 60;
-pub const RETENTION_SECONDS: u64 = 60 * 60;
+pub const SWEEP_SECONDS: u64 = 5;
+pub const RETENTION_SECONDS: u64 = 30;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Retention {
     #[serde(default)]
     pub absent_since: BTreeMap<Id, u64>,
@@ -21,6 +21,9 @@ impl Retention {
     /// A desktop audio-control move is a user routing edit too. Route IDs can
     /// change during reconciliation, so compare their actual signal paths.
     pub fn protect_changed_routes(&mut self, before: &Scene, after: &Scene) {
+        if before.routes == after.routes {
+            return;
+        }
         let routes = |scene: &Scene, id| {
             let mut routes: Vec<_> = scene
                 .routes
@@ -147,31 +150,31 @@ mod tests {
     }
 
     #[test]
-    fn expires_after_full_hour_and_removes_routes_with_new_revision() {
+    fn expires_after_retention_period_and_removes_routes_with_new_revision() {
         let (mut saved, id) = fixture();
         observe(&mut saved, &BTreeSet::new(), 100);
-        assert_eq!(sweep(&mut saved, 3699).unwrap(), 0);
+        assert_eq!(sweep(&mut saved, 129).unwrap(), 0);
         assert_eq!(sweep(&mut saved, 50).unwrap(), 0, "clock reversal cannot expire a channel");
         let revision = saved.scene.revision;
-        assert_eq!(sweep(&mut saved, 3700).unwrap(), 1);
+        assert_eq!(sweep(&mut saved, 130).unwrap(), 1);
         assert!(saved.scene.strip(id).is_none());
         assert!(saved.scene.routes.is_empty());
         assert!(saved.retention.absent_since.is_empty());
         assert_eq!(saved.scene.revision, revision + 1);
-        assert_eq!(sweep(&mut saved, 10000).unwrap(), 0);
+        assert_eq!(sweep(&mut saved, 1000).unwrap(), 0);
     }
 
     #[test]
     fn present_or_paused_streams_reset_absence_and_timestamps_survive_restart() {
         let (mut saved, id) = fixture();
         observe(&mut saved, &BTreeSet::new(), 100);
-        observe(&mut saved, &BTreeSet::from([id]), 3699);
+        observe(&mut saved, &BTreeSet::from([id]), 129);
         assert_eq!(sweep(&mut saved, 9000).unwrap(), 0);
         observe(&mut saved, &BTreeSet::new(), 9000);
         let mut restored: Saved = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
-        observe(&mut restored, &BTreeSet::new(), 10000);
-        assert_eq!(sweep(&mut restored, 12599).unwrap(), 0);
-        assert_eq!(sweep(&mut restored, 12600).unwrap(), 1);
+        observe(&mut restored, &BTreeSet::new(), 9010);
+        assert_eq!(sweep(&mut restored, 9029).unwrap(), 0);
+        assert_eq!(sweep(&mut restored, 9030).unwrap(), 1);
     }
 
     #[test]

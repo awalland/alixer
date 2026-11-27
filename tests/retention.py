@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the real one-minute cleanup timer against private PipeWire/state."""
+"""Exercise the real cleanup timer against private PipeWire/state."""
 import json
 import os
 from pathlib import Path
@@ -71,7 +71,7 @@ with tempfile.TemporaryDirectory(prefix="alixer-retention-") as tmp:
                 id=str(uuid.uuid4()), source=id, destination=dict(kind="Output", id="test.speakers"),
                 source_channel=0, target_channel=0, gain=1.0, tap="Post"))
         now = int(time.time())
-        saved["retention"] = dict(absent_since={ids[0]: now - 7200, ids[1]: now, ids[2]: now - 7200},
+        saved["retention"] = dict(absent_since={ids[0]: now - 60, ids[1]: now, ids[2]: now - 60},
                                   protected=[ids[2]], history_imported=True)
         db.execute("UPDATE state SET json=?", (json.dumps(saved),))
         db.commit()
@@ -88,7 +88,7 @@ with tempfile.TemporaryDirectory(prefix="alixer-retention-") as tmp:
         assert ids[0] in [s["id"] for s in state["scene"]["strips"]], "cleanup must run on its schedule"
         revision = state["scene"]["revision"]
         state = wait(lambda: (s if ids[0] not in [c["id"] for c in s["scene"]["strips"]] else None)
-                     if (s := snapshot()) else None, "scheduled expiration", seconds=70)
+                     if (s := snapshot()) else None, "scheduled expiration", seconds=15)
         remaining = {s["id"] for s in state["scene"]["strips"]}
         assert set(ids[1:]) <= remaining, "recent and customized channels survive"
         assert all(r["source"] != ids[0] for r in state["scene"]["routes"])

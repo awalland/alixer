@@ -254,12 +254,12 @@ Mixer state and GUI preferences are saved under `~/.local/state/alixer` (or
 `$XDG_STATE_HOME/alixer`). Use `ALIXER_STATE_DIR` for an isolated state directory.
 Restart the service after updating the binaries.
 
-The service checks playback history once a minute and removes default playback
-channels that have been absent for at least one hour, together with their routes.
-Paused streams still count as present. Returning before the hour resets the timer.
-Existing channels without an absence timestamp get a full hour after upgrading.
-Absence timestamps survive service restarts; cleanup waits for a connected audio
-backend and resets the timers if PipeWire disconnects.
+The service checks playback history every 5 seconds and removes default playback
+channels that have been absent for at least 30 seconds, together with their routes.
+Paused streams still count as present. Returning before the 30 seconds expire resets
+the timer. Existing channels without an absence timestamp get a full 30 seconds after
+upgrading. Absence timestamps survive service restarts; cleanup waits for a connected
+audio backend and resets the timers if PipeWire disconnects.
 
 Customized playback channels are retained: effects, gain/mute/solo, names, colors,
 custom routing, aux sends, and unresolved routing conflicts protect a channel.

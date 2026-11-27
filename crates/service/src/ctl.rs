@@ -18,6 +18,7 @@ fn exchange(command: Command, revision: Option<u64>) -> Result<Reply> {
         &mut stream,
         &Request {
             version: VERSION,
+            compact: false,
             id: 1,
             revision,
             command,

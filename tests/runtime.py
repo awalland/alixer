@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Integration tests use private audio, D-Bus, config, state, and runtime directories."""
-import array, json, math, os, pathlib, shutil, socket, subprocess, sys, tempfile, time, wave
+import array, json, math, os, pathlib, shutil, socket, sqlite3, subprocess, sys, tempfile, time, wave
 
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 BIN=pathlib.Path(os.environ.get("ALIXER_TEST_BIN_DIR",ROOT/"target/debug")).resolve()
@@ -56,6 +56,29 @@ with tempfile.TemporaryDirectory(prefix="alixer-test-") as tmp:
             edit(dict(type="AddAuxSend",source=strip,aux=None))
             aux=next(s["id"] for s in snapshot()["scene"]["strips"] if s["kind"]=="Aux")
             edit(dict(type="SetAuxSend",source=strip,aux=aux,gain=.7,tap="Pre"))
+            # Acknowledged control edits survive even without a graceful checkpoint.
+            before_crash=snapshot()["scene"]
+            daemon.kill();daemon.wait(timeout=5)
+            daemon=spawn([str(BIN/"alixerd"),"--offline"])
+            assert wait(snapshot,"control journal recovery")["scene"]==before_crash
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(3);client.connect(str(root/"run/alixer/control.sock"))
+                reader=client.makefile("rb")
+                def poll(compact=True):
+                    client.sendall((json.dumps(dict(version=7,id=1,compact=compact,
+                        revision=before_crash["revision"],command=dict(type="Snapshot")))+"\n").encode())
+                    return json.loads(reader.readline())["result"]["Ok"]["type"]
+                assert poll()=="Snapshot" and poll()=="Meters" and poll(False)=="Snapshot"
+                edit(dict(type="Gain",strip=strip,value=.4))
+                assert poll()=="Snapshot"
+            # A refused journal write must roll back the edit and its revision.
+            original=snapshot()["scene"]
+            with sqlite3.connect(root/"state/alixer/state.sqlite3") as db:
+                db.execute("CREATE TRIGGER reject_edit BEFORE INSERT ON operations BEGIN SELECT RAISE(FAIL,'test write failure'); END")
+                failure=request(dict(type="Edit",value=dict(type="SetAuxSend",source=strip,aux=aux,gain=.1,tap="Post")),original["revision"])
+                assert "test write failure" in failure["result"]["Err"]
+                assert snapshot()["scene"]==original
+                db.execute("DROP TRIGGER reject_edit")
             stale=request({"type":"Edit","value":dict(type="Mute",strip=strip,value=True)},0)
             assert "Err" in stale["result"]
             order=[s["id"] for s in reversed(snapshot()["scene"]["strips"])]

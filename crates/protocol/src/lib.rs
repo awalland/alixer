@@ -19,6 +19,9 @@ pub struct Request {
     pub version: u32,
     pub id: u64,
     pub revision: Option<u64>,
+    /// On a persistent connection, accept meter-only replies after a full snapshot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact: bool,
     pub command: Command,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -46,6 +49,13 @@ pub struct Snapshot {
     #[serde(default)]
     pub plugin_meters: Vec<(Id, String, f32)>,
 }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Meters {
+    pub peaks: Vec<(Id, f32)>,
+    pub channel_peaks: Vec<(Id, Vec<f32>)>,
+    pub plugin_meters: Vec<(Id, String, f32)>,
+}
+
 impl Snapshot {
     pub fn stream_active(&self, strip: &Strip) -> bool {
         if let Some(active) = &self.active_streams {
@@ -69,6 +79,7 @@ pub struct Reply {
 #[serde(tag = "type", content = "value")]
 pub enum Payload {
     Snapshot(Snapshot),
+    Meters(Meters),
     Accepted,
     Plugins(serde_json::Value),
 }

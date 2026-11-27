@@ -19,7 +19,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     os::unix::net::UnixStream,
     sync::mpsc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const BG: Color32 = Color32::from_rgb(17, 20, 24);
@@ -43,6 +43,7 @@ fn output_masters(snapshot: &Snapshot, show_offline: bool) -> impl Iterator<Item
 }
 enum Event {
     Snapshot(Snapshot),
+    Meters(Meters),
     Error(String),
     Disconnected(String),
     Catalog(Result<serde_json::Value, String>),
@@ -56,7 +57,7 @@ struct App {
     selected: Option<Id>,
     new_bus: Option<bool>,
     bus_name: String,
-    catalog: serde_json::Value,
+    catalog: plugins::Catalog,
     catalog_requested: bool,
     catalog_loading: bool,
     catalog_error: String,
@@ -70,52 +71,83 @@ struct App {
     names: BTreeMap<Id, String>,
     preferences: preferences::Preferences,
 }
-fn exchange(
-    stream: &mut UnixStream,
-    command: Command,
-    revision: Option<u64>,
-) -> Result<Reply, String> {
-    let frame_limit = reply_frame_limit(&command);
-    serde_json::to_writer(
-        &mut *stream,
-        &Request {
-            version: VERSION,
-            id: 1,
-            revision,
-            command,
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    stream.write_all(b"\n").map_err(|e| e.to_string())?;
-    let mut line = String::new();
-    BufReader::new(stream.try_clone().map_err(|e| e.to_string())?)
-        .take((frame_limit + 1) as u64)
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    if line.len() > frame_limit {
-        return Err("Service response exceeded limit".into());
-    }
-    let reply: Reply = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-    if reply.version != VERSION {
-        return Err(format!(
-            "Service protocol {} is incompatible with GUI protocol {VERSION}; restart alixerd after rebuilding",
-            reply.version
-        ));
-    }
-    Ok(reply)
+struct Connection {
+    writer: UnixStream,
+    reader: BufReader<UnixStream>,
+    write_buf: Vec<u8>,
+    read_buf: String,
 }
-fn fetch_catalog(mut stream: UnixStream) -> Result<serde_json::Value, String> {
+impl Connection {
+    fn new(stream: UnixStream) -> Result<Self, String> {
+        let reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+        Ok(Self {
+            writer: stream,
+            reader,
+            write_buf: Vec::with_capacity(512),
+            read_buf: String::with_capacity(4096),
+        })
+    }
+    fn exchange(&mut self, command: Command, revision: Option<u64>) -> Result<Reply, String> {
+        let frame_limit = reply_frame_limit(&command);
+        self.write_buf.clear();
+        serde_json::to_writer(
+            &mut self.write_buf,
+            &Request {
+                version: VERSION,
+                compact: matches!(command, Command::Snapshot),
+                id: 1,
+                revision,
+                command,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        self.write_buf.push(b'\n');
+        self.writer
+            .write_all(&self.write_buf)
+            .map_err(|e| e.to_string())?;
+        self.read_buf.clear();
+        self.reader
+            .by_ref()
+            .take((frame_limit + 1) as u64)
+            .read_line(&mut self.read_buf)
+            .map_err(|e| e.to_string())?;
+        if self.read_buf.len() > frame_limit {
+            return Err("Service response exceeded limit".into());
+        }
+        let reply: Reply = serde_json::from_str(&self.read_buf).map_err(|e| e.to_string())?;
+        if reply.version != VERSION {
+            return Err(format!(
+                "Service protocol {} is incompatible with GUI protocol {VERSION}; restart alixerd after rebuilding",
+                reply.version
+            ));
+        }
+        Ok(reply)
+    }
+}
+fn fetch_catalog(stream: UnixStream) -> Result<serde_json::Value, String> {
     stream
         .set_read_timeout(Some(PLUGIN_SCAN_TIMEOUT))
         .map_err(|e| e.to_string())?;
     stream
         .set_write_timeout(Some(Duration::from_secs(2)))
         .map_err(|e| e.to_string())?;
-    match exchange(&mut stream, Command::Plugins, None)?.result? {
+    let mut conn = Connection::new(stream)?;
+    match conn.exchange(Command::Plugins, None)?.result? {
         Payload::Plugins(value) => Ok(value),
         _ => Err("Unexpected plugin catalog response".into()),
     }
 }
+fn supersedes(new: &Command, previous: &Command) -> bool {
+    match (new, previous) {
+        (Command::Edit(Edit::Gain { strip: a, .. }), Command::Edit(Edit::Gain { strip: b, .. })) => a == b,
+        (Command::Edit(Edit::SetControl { strip: a, insert: i, symbol: s, .. }),
+         Command::Edit(Edit::SetControl { strip: b, insert: j, symbol: t, .. })) => (a, i, s) == (b, j, t),
+        (Command::Edit(Edit::SetAuxSend { source: a, aux: i, gain: Some(_), tap: None }),
+         Command::Edit(Edit::SetAuxSend { source: b, aux: j, gain: Some(_), tap: None })) => (a, i) == (b, j),
+        _ => false,
+    }
+}
+
 fn ipc_worker(
     socket_path: std::path::PathBuf,
     commands: mpsc::Receiver<Command>,
@@ -123,14 +155,32 @@ fn ipc_worker(
     ctx: egui::Context,
 ) {
     let mut revision = None;
-    let mut socket: Option<UnixStream> = None;
+    let mut connection: Option<Connection> = None;
+    let mut next_refresh = Instant::now();
+    let mut pending = None;
+    let mut last_meters: Option<Meters> = None;
     loop {
-        if socket.is_none() {
+        if connection.is_none() {
             match UnixStream::connect(socket_path.clone()) {
                 Ok(s) => {
                     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
                     let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
-                    socket = Some(s);
+                    match Connection::new(s) {
+                        Ok(conn) => connection = Some(conn),
+                        Err(e) => {
+                            if events
+                                .send(Event::Disconnected(format!(
+                                    "Reconnecting to service · {e}"
+                                )))
+                                .is_err()
+                            {
+                                return;
+                            }
+                            ctx.request_repaint();
+                            std::thread::sleep(Duration::from_millis(500));
+                            continue;
+                        }
+                    }
                 }
                 Err(e) => {
                     if events
@@ -147,27 +197,54 @@ fn ipc_worker(
                 }
             }
         }
-        let stream = socket.as_mut().unwrap();
+        let conn = connection.as_mut().unwrap();
         let mut failure = None;
+        let mut repaint = false;
         // A replacement daemon may have a different revision. Refresh before
         // sending queued edits, including the first request after a restart.
-        match exchange(stream, Command::Snapshot, None) {
-            Ok(reply) => {
-                revision = Some(reply.revision);
-                match reply.result {
-                    Ok(Payload::Snapshot(snapshot)) => {
-                        if events.send(Event::Snapshot(snapshot)).is_err() {
-                            return;
+        if revision.is_none() || Instant::now() >= next_refresh {
+            match conn.exchange(Command::Snapshot, revision) {
+                Ok(reply) => {
+                    revision = Some(reply.revision);
+                    match reply.result {
+                        Ok(Payload::Snapshot(snapshot)) => {
+                            last_meters = Some(Meters {
+                                peaks: snapshot.peaks.clone(),
+                                channel_peaks: snapshot.channel_peaks.clone(),
+                                plugin_meters: snapshot.plugin_meters.clone(),
+                            });
+                            if events.send(Event::Snapshot(snapshot)).is_err() {
+                                return;
+                            }
+                            repaint = true;
                         }
+                        Ok(Payload::Meters(meters)) => {
+                            if last_meters.as_ref() != Some(&meters) {
+                                last_meters = Some(meters.clone());
+                                if events.send(Event::Meters(meters)).is_err() {
+                                    return;
+                                }
+                                repaint = true;
+                            }
+                        }
+                        Err(e) => failure = Some(e),
+                        _ => failure = Some("Unexpected service snapshot response".into()),
                     }
-                    Err(e) => failure = Some(e),
-                    _ => failure = Some("Unexpected service snapshot response".into()),
                 }
+                Err(e) => failure = Some(e),
             }
-            Err(e) => failure = Some(e),
+            next_refresh = Instant::now() + Duration::from_millis(100);
         }
         if failure.is_none() {
-            for command in commands.try_iter() {
+            while let Some(mut command) = pending.take().or_else(|| commands.try_recv().ok()) {
+                while let Ok(next) = commands.try_recv() {
+                    if supersedes(&next, &command) {
+                        command = next;
+                    } else {
+                        pending = Some(next);
+                        break;
+                    }
+                }
                 if matches!(command, Command::Plugins) {
                     let events = events.clone();
                     let ctx = ctx.clone();
@@ -181,14 +258,12 @@ fn ipc_worker(
                     });
                     continue;
                 }
-                match exchange(stream, command, revision) {
+                match conn.exchange(command, revision) {
                     Ok(reply) => {
                         revision = Some(reply.revision);
-                        match reply.result {
-                            Err(e) => {
-                                let _ = events.send(Event::Error(e));
-                            }
-                            _ => {}
+                        repaint = true;
+                        if let Err(e) = reply.result {
+                            let _ = events.send(Event::Error(e));
                         }
                     }
                     Err(e) => {
@@ -202,11 +277,21 @@ fn ipc_worker(
             let _ = events.send(Event::Disconnected(format!(
                 "Reconnecting to service · {e}"
             )));
-            socket = None;
+            connection = None;
             revision = None;
+            last_meters = None;
+            repaint = true;
         }
-        ctx.request_repaint();
-        std::thread::sleep(Duration::from_millis(100));
+        if repaint {
+            ctx.request_repaint();
+        }
+        if connection.is_some() && pending.is_none() {
+            match commands.recv_timeout(next_refresh.saturating_duration_since(Instant::now())) {
+                Ok(command) => pending = Some(command),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
     }
 }
 impl App {
@@ -220,13 +305,20 @@ impl App {
                     }
                     self.snapshot = Some(snapshot);
                 }
+                Event::Meters(meters) => {
+                    if let Some(snapshot) = &mut self.snapshot {
+                        snapshot.peaks = meters.peaks;
+                        snapshot.channel_peaks = meters.channel_peaks;
+                        snapshot.plugin_meters = meters.plugin_meters;
+                    }
+                }
                 Event::Error(e) => self.error = e,
                 Event::Disconnected(e) => self.connection_error = e,
                 Event::Catalog(result) => {
                     self.catalog_loading = false;
                     match result {
                         Ok(value) => {
-                            self.catalog = value;
+                            self.catalog = plugins::Catalog::from_value(&value);
                             self.catalog_error.clear();
                         }
                         Err(e) => self.catalog_error = e,
@@ -259,7 +351,7 @@ impl App {
             selected: None,
             new_bus: None,
             bus_name: String::new(),
-            catalog: serde_json::Value::Null,
+            catalog: plugins::Catalog::default(),
             catalog_requested: false,
             catalog_loading: false,
             catalog_error: String::new(),
@@ -405,12 +497,23 @@ impl App {
                 let mut db=if strip.gain<=0.00001{-60.0}else{20.0*strip.gain.log10()};
                 let response=ui.add_enabled(online,fader::Fader::new(&mut db,strip.id));
                 if response.changed(){self.edit(Edit::Gain{strip:strip.id,value:if db<=-60.0{0.0}else{10.0_f32.powf(db/20.0)}});}
-                let peaks=if output{snapshot.channel_peaks.iter().find(|(id,_)|*id==strip.id).map(|(_,p)|p.clone()).unwrap_or_else(||vec![0.0;strip.channels.len()])}else{vec![snapshot.peaks.iter().find(|(id,_)|*id==strip.id).map(|(_,p)|*p).unwrap_or_default()]};
+                let single_peak = [snapshot.peaks.iter().find(|(id,_)|*id==strip.id).map(|(_,p)|*p).unwrap_or_default()];
+                let channel_peaks = if output {
+                    snapshot.channel_peaks.iter().find(|(id,_)|*id==strip.id).map(|(_,p)|p.as_slice())
+                } else { None };
+                let zero_peaks;
+                let peaks: &[f32] = if output {
+                    if let Some(p) = channel_peaks { p } else { zero_peaks = vec![0.0; strip.channels.len()]; &zero_peaks }
+                } else {
+                    &single_peak
+                };
                 let meter_max=(ui.available_width()-32.0-ui.spacing().item_spacing.x).max(15.0);
                 let width=if output{(peaks.len()as f32*10.0).clamp(15.0,80.0).min(meter_max)}else{15.0};
                 let(rect,response)=ui.allocate_exact_size(Vec2::new(width,fader_height),egui::Sense::hover());
-                let levels=peaks.iter().map(|p|if *p<=0.0{"−∞ dBFS".into()}else{format!("{:.1} dBFS",20.0*p.log10())}).collect::<Vec<String>>().join(" / ");
-                response.on_hover_text(if strip.kind==StripKind::SystemSounds{format!("Loudest active system sound\n{levels}")}else if strip.kind==StripKind::Output{format!("{}\n{}\nAfter inserts, before device volume/mute",strip.channels.join(" / "),levels)}else{format!("Post-fader signal\n{levels}")});
+                response.on_hover_ui(|ui| {
+                    let levels=peaks.iter().map(|p|if *p<=0.0{"−∞ dBFS".into()}else{format!("{:.1} dBFS",20.0*p.log10())}).collect::<Vec<String>>().join(" / ");
+                    ui.label(if strip.kind==StripKind::SystemSounds{format!("Loudest active system sound\n{levels}")}else if strip.kind==StripKind::Output{format!("{}\n{}\nAfter inserts, before device volume/mute",strip.channels.join(" / "),levels)}else{format!("Post-fader signal\n{levels}")});
+                });
                 for(ch,peak)in peaks.iter().enumerate(){
                     let mut meter=rect;let step=width/peaks.len().max(1)as f32;meter.min.x+=ch as f32*step;meter.max.x=meter.min.x+(step-1.0).max(0.5);
                     ui.painter().rect_filled(meter,2.0,Color32::from_gray(12));
@@ -426,7 +529,8 @@ impl App {
             });
             let mut db=if strip.gain<=0.0{-60.0}else{20.0*strip.gain.log10()};
             if ui.add_enabled(online,egui::DragValue::new(&mut db).range(-60.0..=12.0).speed(0.1).suffix(" dB")).changed(){self.edit(Edit::Gain{strip:strip.id,value:if db<=-60.0{0.0}else{10.0_f32.powf(db/20.0)}});}
-            ui.add(egui::Label::new(RichText::new(strip.channels.join(" / ")).small().color(DIM)).truncate()).on_hover_text(strip.channels.join(" / "));
+            let channel_text = strip.channels.join(" / ");
+            ui.add(egui::Label::new(RichText::new(&channel_text).small().color(DIM)).truncate()).on_hover_text(channel_text);
             if strip.kind == StripKind::SystemSounds {
                 ui.label(RichText::new("Shared volume · mute").small().color(DIM));
             } else {
@@ -619,7 +723,7 @@ impl eframe::App for App {
             _ => {}
         }
         self.receive_events();
-        let snapshot = self.snapshot.clone();
+        let snapshot = self.snapshot.take();
         egui::Panel::top("header")
             .frame(egui::Frame::new().fill(PANEL).inner_margin(16.0))
             .show(root, |ui| {
@@ -768,6 +872,7 @@ impl eframe::App for App {
                     });
                 });
         }
+        self.snapshot = snapshot;
     }
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -817,7 +922,7 @@ fn test_app() -> (App, mpsc::Receiver<Command>) {
         selected: None,
         new_bus: None,
         bus_name: String::new(),
-        catalog: serde_json::Value::Null,
+        catalog: plugins::Catalog::default(),
         catalog_requested: false,
         catalog_loading: false,
         catalog_error: String::new(),

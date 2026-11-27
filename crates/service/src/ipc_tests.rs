@@ -5,6 +5,7 @@ fn request(stream: &mut UnixStream, command: Command) {
         &mut *stream,
         &Request {
             version: VERSION,
+            compact: false,
             id: 1,
             revision: None,
             command,
@@ -25,16 +26,7 @@ fn reply(stream: &mut UnixStream) -> Reply {
 #[test]
 fn scanning_plugins_does_not_occupy_the_control_loop() {
     let (tx, rx) = mpsc::sync_channel(32);
-    let public = Arc::new(Published::new(Snapshot {
-        active_streams: None,
-        scene: Scene::default(),
-        observation: Observation::default(),
-        conflicts: vec![],
-        status: "Test".into(),
-        peaks: vec![],
-        channel_peaks: vec![],
-        plugin_meters: vec![],
-    }));
+    let public = Arc::new(Published::new(0));
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let (mut catalog_client, catalog_server) = UnixStream::pair().unwrap();
@@ -61,12 +53,12 @@ fn scanning_plugins_does_not_occupy_the_control_loop() {
     assert!(matches!(incoming.request.command, Command::Snapshot));
     incoming
         .reply
-        .send(Reply {
+        .send((Reply {
             version: VERSION,
             id: 1,
             revision: 0,
             result: Ok(Payload::Accepted),
-        })
+        }, 0))
         .unwrap();
     assert!(matches!(
         reply(&mut control_client).result,
@@ -85,29 +77,24 @@ fn scanning_plugins_does_not_occupy_the_control_loop() {
 
 #[test]
 fn subscription_releases_metering_when_the_client_disconnects() {
-    let (tx, _rx) = mpsc::sync_channel(32);
-    let public = Arc::new(Published::new(Snapshot {
-        active_streams: None,
-        scene: Scene::default(),
-        observation: Observation::default(),
-        conflicts: vec![],
-        status: "Test".into(),
-        peaks: vec![],
-        channel_peaks: vec![],
-        plugin_meters: vec![],
-    }));
+    let (tx, rx) = mpsc::sync_channel(32);
+    let public = Arc::new(Published::new(0));
     assert!(!public.metering.enabled());
     let (mut client, server) = UnixStream::pair().unwrap();
     let worker_public = public.clone();
     let worker = std::thread::spawn(move || serve(server, tx, worker_public));
     request(&mut client, Command::Subscribe);
-    assert!(matches!(
-        reply(&mut client).result,
-        Ok(Payload::Snapshot(_))
-    ));
+    let respond = || {
+        let incoming = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        incoming.reply.send((Reply { version: VERSION, id: 1, revision: 0,
+            result: Ok(Payload::Accepted) }, 0)).unwrap();
+    };
+    respond();
+    assert!(matches!(reply(&mut client).result, Ok(Payload::Accepted)));
     assert!(public.metering.enabled());
     client.shutdown(std::net::Shutdown::Both).unwrap();
     drop(client);
+    respond();
     assert!(worker.join().unwrap().is_err());
     assert!(!public.metering.enabled());
 }

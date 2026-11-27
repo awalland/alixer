@@ -148,20 +148,22 @@ impl App {
                                     tap: None,
                                 });
                             }
-                            response.clone().on_hover_text(format!(
-                                "{} · {} · {}",
-                                send.name,
-                                if send.gain == 0.0 {
-                                    "−∞ dB".into()
-                                } else {
-                                    format!("{:.1} dB", db)
-                                },
-                                match send.tap {
-                                    Some(Tap::Pre) => "Pre-fader",
-                                    Some(Tap::Post) => "Post-fader",
-                                    None => "Mixed taps",
-                                }
-                            ));
+                            response.clone().on_hover_ui(|ui| {
+                                ui.label(format!(
+                                    "{} · {} · {}",
+                                    send.name,
+                                    if send.gain == 0.0 {
+                                        "−∞ dB".into()
+                                    } else {
+                                        format!("{:.1} dB", db)
+                                    },
+                                    match send.tap {
+                                        Some(Tap::Pre) => "Pre-fader",
+                                        Some(Tap::Post) => "Post-fader",
+                                        None => "Mixed taps",
+                                    }
+                                ));
+                            });
                             response.context_menu(|ui| {
                                 for (tap, label) in
                                     [(Tap::Pre, "Pre-fader"), (Tap::Post, "Post-fader")]

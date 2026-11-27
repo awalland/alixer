@@ -17,8 +17,8 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -29,18 +29,12 @@ extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 struct Published {
-    snapshot: Mutex<Snapshot>,
+    revision: AtomicU64,
     metering: Arc<alixer_audio::Metering>,
 }
 impl Published {
-    fn new(snapshot: Snapshot) -> Self {
-        Self {
-            snapshot: Mutex::new(snapshot),
-            metering: Arc::default(),
-        }
-    }
-    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Snapshot>> {
-        self.snapshot.lock()
+    fn new(revision: u64) -> Self {
+        Self { revision: AtomicU64::new(revision), metering: Arc::default() }
     }
 }
 struct Subscription(Arc<alixer_audio::Metering>);
@@ -57,7 +51,8 @@ impl Drop for Subscription {
 }
 struct Incoming {
     request: Request,
-    reply: mpsc::Sender<Reply>,
+    known_generation: Option<u64>,
+    reply: mpsc::Sender<(Reply, u64)>,
 }
 fn private_dir(path: &std::path::Path) -> Result<()> {
     let mut builder = std::fs::DirBuilder::new();
@@ -75,10 +70,6 @@ fn main() -> Result<()> {
     let offline = std::env::args().any(|a| a == "--offline");
     let state = state_dir();
     private_dir(&state)?;
-    let mut store = Store::open(&state.join("state.sqlite3"))?;
-    let mut saved = store.load()?;
-    // Device controls are authoritative across service downtime.
-    saved.checkpoint.observation.outputs.clear();
     let runtime = runtime_dir();
     private_dir(&runtime)?;
     // flock covers startup and stale socket cleanup; a second service cannot unlink a live listener.
@@ -91,6 +82,10 @@ fn main() -> Result<()> {
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         bail!("Alixer is already running");
     }
+    let mut store = Store::open(&state.join("state.sqlite3"))?;
+    let mut saved = store.load()?;
+    // Device controls are authoritative across service downtime.
+    saved.checkpoint.observation.outputs.clear();
     let socket = runtime.join("control.sock");
     if socket.exists() {
         std::fs::remove_file(&socket)?;
@@ -98,21 +93,7 @@ fn main() -> Result<()> {
     let listener = UnixListener::bind(&socket)?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
     let (tx, rx) = mpsc::sync_channel::<Incoming>(32);
-    let initial = Snapshot {
-        active_streams: Some(vec![]),
-        scene: saved.scene.clone(),
-        observation: Observation::default(),
-        conflicts: saved.conflicts.clone(),
-        status: if offline {
-            "Offline mode".into()
-        } else {
-            "Connecting to PipeWire".into()
-        },
-        peaks: vec![],
-        channel_peaks: vec![],
-        plugin_meters: vec![],
-    };
-    let public = Arc::new(Published::new(initial));
+    let public = Arc::new(Published::new(saved.scene.revision));
     let published = public.clone();
     std::thread::spawn(move || {
         for connection in listener.incoming() {
@@ -140,9 +121,9 @@ fn main() -> Result<()> {
     let mut backend = if offline {
         None
     } else {
-        Some(alixer_audio::Backend::start(public.metering.clone()))
+        Some(alixer_audio::Backend::start(public.metering.clone())?)
     };
-    let mut actual = Observation::default();
+    let mut actual = Arc::<Observation>::default();
     let mut observation_seen = false;
     let mut status = if offline {
         "Offline mode".to_string()
@@ -151,11 +132,10 @@ fn main() -> Result<()> {
     };
     let mut peaks = vec![];
     let mut apply_dirty = true;
-    let mut publish_dirty = true;
+    let mut generation = 0u64;
     let mut pending = None;
     let mut channel_peaks = vec![];
     let mut plugin_meters = vec![];
-    let mut output_controls = vec![];
     let mut last_cleanup = Instant::now();
     // Metadata is immutable for a running service; knob drags must not rescan LV2 bundles.
     let mut plugin_metadata = std::collections::BTreeMap::new();
@@ -177,14 +157,10 @@ fn main() -> Result<()> {
             if state_changed {
                 store.save(&saved, None)?;
                 apply_dirty = true;
-                publish_dirty = true;
+                generation += 1;
             }
             if let Some(update) = latest {
-                publish_dirty = true;
-                if !update.states.is_empty() {
-                    capture_states(&mut saved, update.states);
-                    store.save(&saved, None)?;
-                }
+                if status != update.status { generation += 1; }
                 status = update.status;
                 peaks = update.peaks;
                 channel_peaks = update.channel_peaks;
@@ -197,9 +173,12 @@ fn main() -> Result<()> {
                 }
                 // A disconnect is not a new baseline and cannot erase a usable observation.
                 if status.starts_with("Connected") || status.starts_with("Audio error") {
-                    if !observation_seen || actual != update.observation {
+                    let changed = !observation_seen ||
+                        (!Arc::ptr_eq(&actual, &update.observation) && actual != update.observation);
+                    actual = update.observation;
+                    if changed {
+                        generation += 1;
                         observation_seen = true;
-                        actual = update.observation;
                         let reconciled = reconcile::reconcile(
                             &saved.scene,
                             &saved.checkpoint,
@@ -210,7 +189,7 @@ fn main() -> Result<()> {
                         saved.scene = reconciled.scene;
                         saved.conflicts = reconciled.conflicts;
                         saved.checkpoint = Checkpoint {
-                            observation: actual.clone(),
+                            observation: (*actual).clone(),
                             bindings: reconciled.bindings,
                         };
                         let present = active_stream_ids(&actual, &saved.checkpoint).into_iter().collect();
@@ -221,17 +200,22 @@ fn main() -> Result<()> {
                 }
             }
         }
-        while let Some(incoming) = pending.take().or_else(|| rx.try_recv().ok()) {
+        if let Some(incoming) = pending.take().or_else(|| rx.try_recv().ok()) {
             let request = incoming.request;
             let result: Result<Payload> = (|| {
                 if request.version != VERSION {
                     bail!("Unsupported protocol version {}", request.version);
                 }
                 match &request.command {
+                    Command::Snapshot if request.compact && request.revision == Some(saved.scene.revision) && incoming.known_generation == Some(generation) => Ok(Payload::Meters(Meters {
+                        peaks: peaks.clone(),
+                        channel_peaks: channel_peaks.clone(),
+                        plugin_meters: plugin_meters.clone(),
+                    })),
                     Command::Snapshot => Ok(Payload::Snapshot(Snapshot {
                         active_streams: Some(active_stream_ids(&actual, &saved.checkpoint)),
                         scene: saved.scene.clone(),
-                        observation: actual.clone(),
+                        observation: (*actual).clone(),
                         conflicts: saved.conflicts.clone(),
                         status: status.clone(),
                         peaks: peaks.clone(),
@@ -254,9 +238,8 @@ fn main() -> Result<()> {
                         if request.revision != Some(saved.scene.revision) {
                             bail!("Stale revision; refresh before editing");
                         }
-                        let mut next = saved.clone();
                         if let Edit::Gain { strip, .. } | Edit::Mute { strip, .. } = edit {
-                            if let Some(key) = next
+                            if let Some(key) = saved
                                 .scene
                                 .strip(*strip)
                                 .filter(|s| s.kind == alixer_core::StripKind::Output)
@@ -269,9 +252,10 @@ fn main() -> Result<()> {
                                 }
                             }
                         }
+                        let mut parameter_default = None;
                         match edit {
                             Edit::AddInsert { strip, uri } => {
-                                let s = next.scene.strip(*strip).context("Unknown strip")?;
+                                let s = saved.scene.strip(*strip).context("Unknown strip")?;
                                 let plugin = alixer_lv2::validate(
                                     &Insert {
                                         id: Id::new_v4(),
@@ -290,7 +274,7 @@ fn main() -> Result<()> {
                                 symbol,
                                 value,
                             } => {
-                                let s = next.scene.strip(*strip).context("Unknown strip")?;
+                                let s = saved.scene.strip(*strip).context("Unknown strip")?;
                                 let slot = s
                                     .inserts
                                     .iter()
@@ -309,42 +293,24 @@ fn main() -> Result<()> {
                                     .iter()
                                     .find(|p| &p.symbol == symbol && p.control && p.input)
                                     .context("Unknown control")?;
+                                parameter_default = Some(port.default.clamp(port.min, port.max));
                                 if !value.is_finite() || *value < port.min || *value > port.max {
                                     bail!("Control outside plugin range");
                                 }
                             }
                             _ => {}
                         }
+                        if let Some(id) = edit.control_strip() {
+                            commit_control(&mut saved, &store, backend.as_ref(), id, edit, parameter_default)?;
+                            return Ok(Payload::Accepted);
+                        }
+                        let mut next = saved.clone();
                         next.retention.protect_edit(&next.scene, edit);
                         next.scene.edit(edit.clone())?;
                         store.save(&next, Some(&serde_json::to_string(&request.command)?))?;
                         saved = next;
                         if matches!(edit, Edit::Rename { .. } | Edit::ResetOutputName { .. }) {
                             output_names::write(&saved.scene, &output_names::config_path())?;
-                        }
-                        let control = match edit {
-                            Edit::Gain { strip, value } => Some((*strip, Some(*value), None)),
-                            Edit::Mute { strip, value } => Some((*strip, None, Some(*value))),
-                            _ => None,
-                        };
-                        if let Some((id, gain, mute)) = control {
-                            if let Some(key) = saved
-                                .scene
-                                .strip(id)
-                                .filter(|s| s.kind == alixer_core::StripKind::Output)
-                                .and_then(|s| s.output_key.clone())
-                            {
-                                output_controls.push(alixer_audio::OutputControl {
-                                    key,
-                                    gain,
-                                    mute,
-                                    balance: saved
-                                        .scene
-                                        .strip(id)
-                                        .map(|s| s.output_balance.clone())
-                                        .unwrap_or_default(),
-                                });
-                            }
                         }
                         Ok(Payload::Accepted)
                     }
@@ -379,8 +345,8 @@ fn main() -> Result<()> {
             if result.is_ok()
                 && matches!(request.command, Command::Edit(_) | Command::Resolve { .. })
             {
-                apply_dirty = true;
-                publish_dirty = true;
+                apply_dirty |= !matches!(&request.command, Command::Edit(edit) if edit.control_strip().is_some());
+                generation += 1;
             }
             let reply = Reply {
                 version: VERSION,
@@ -388,19 +354,22 @@ fn main() -> Result<()> {
                 revision: saved.scene.revision,
                 result: result.map_err(|e| format!("{e:#}")),
             };
-            let _ = incoming.reply.send(reply);
+            let _ = incoming.reply.send((reply, generation));
         }
         if last_cleanup.elapsed() >= Duration::from_secs(retention::SWEEP_SECONDS) {
             last_cleanup = Instant::now();
             if observation_seen && status.starts_with("Connected") {
+                let before_retention = saved.retention.clone();
                 let present = active_stream_ids(&actual, &saved.checkpoint).into_iter().collect();
                 retention::observe(&mut saved, &present, unix_seconds());
                 let removed = retention::sweep(&mut saved, unix_seconds())?;
-                store.save(&saved, None)?;
+                if removed > 0 || saved.retention != before_retention {
+                    store.save(&saved, None)?;
+                }
                 if removed > 0 {
-                    eprintln!("Removed {removed} default playback channels absent for one hour");
+                    eprintln!("Removed {removed} default playback channels absent for {} seconds", retention::RETENTION_SECONDS);
                     apply_dirty = true;
-                    publish_dirty = true;
+                    generation += 1;
                     peaks.retain(|(id, _)| saved.scene.strip(*id).is_some());
                     channel_peaks.retain(|(id, _)| saved.scene.strip(*id).is_some());
                 }
@@ -409,31 +378,16 @@ fn main() -> Result<()> {
         if apply_dirty {
             if let Some(backend) = &backend {
                 let suspended = saved.conflicts.iter().filter_map(|c| c.strip).collect();
-                backend.commands.send(alixer_audio::Apply {
+                backend.send(alixer_audio::Command::Apply(alixer_audio::Apply {
                     scene: saved.scene.clone(),
                     bindings: saved.checkpoint.bindings.clone(),
                     suspended,
                     state_dir: state.clone(),
-                    output_controls: std::mem::take(&mut output_controls),
-                })?;
+                }))?;
             }
             apply_dirty = false;
         }
-        if publish_dirty {
-            *public
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Snapshot lock poisoned"))? = Snapshot {
-                active_streams: Some(active_stream_ids(&actual, &saved.checkpoint)),
-                scene: saved.scene.clone(),
-                observation: actual.clone(),
-                conflicts: saved.conflicts.clone(),
-                status: status.clone(),
-                peaks: peaks.clone(),
-                channel_peaks: channel_peaks.clone(),
-                plugin_meters: plugin_meters.clone(),
-            };
-            publish_dirty = false;
-        }
+        public.revision.store(saved.scene.revision, Ordering::Relaxed);
         // IPC wakes us immediately; audio observations arrive at 10 Hz. Avoid
         // serializing and copying an unchanged scene on a 100 Hz polling loop.
         pending = rx.recv_timeout(Duration::from_millis(100)).ok();
@@ -447,6 +401,59 @@ fn main() -> Result<()> {
     std::fs::remove_file(socket)?;
     Ok(())
 }
+fn commit_control(saved: &mut Saved, store: &Store, backend: Option<&alixer_audio::Backend>,
+    id: Id, edit: &Edit, parameter_default: Option<f32>) -> Result<()> {
+    let mut previous = control_values(&saved.scene, edit, id)?;
+    saved.scene.edit_control(edit.clone())?;
+    // The audio callback can consume the change during the disk flush. The
+    // client receives its acknowledgement only after the journal is durable.
+    let result = (|| -> Result<()> {
+        if let Some(backend) = backend {
+            backend.send(alixer_audio::Command::Controls(control_values(&saved.scene, edit, id)?))?;
+        }
+        store.save_control(saved.scene.revision, edit)
+    })();
+    if let Err(error) = result {
+        previous.clone().apply_to(&mut saved.scene);
+        saved.scene.revision -= 1;
+        if let Some(backend) = backend {
+            // The saved scene can omit a parameter that has its LV2 default.
+            if let (alixer_audio::Controls::Strip { strip, .. }, Edit::SetControl { insert, symbol, .. }, Some(default))
+                = (&mut previous, edit, parameter_default)
+            {
+                if let Some(slot) = strip.inserts.iter_mut().find(|i| i.id == *insert) {
+                    slot.controls.entry(symbol.clone()).or_insert(default);
+                }
+            }
+            backend.send(alixer_audio::Command::Controls(previous))?;
+        }
+        return Err(error);
+    }
+    saved.retention.protect_edit(&saved.scene, edit);
+    Ok(())
+}
+
+fn control_values(scene: &Scene, edit: &Edit, id: Id) -> Result<alixer_audio::Controls> {
+    if let Edit::SetAuxSend { aux, .. } = edit {
+        return Ok(alixer_audio::Controls::Routes(scene.routes.iter()
+            .filter(|r| r.source == id && r.destination == Destination::Bus(*aux)).cloned().collect()));
+    }
+    let strip = scene.strip(id).context("Unknown strip")?;
+    Ok(alixer_audio::Controls::Strip { strip: strip.clone(), device: device_control(strip, edit) })
+}
+
+fn device_control(strip: &Strip, edit: &Edit) -> Option<alixer_audio::OutputControl> {
+    if strip.kind != StripKind::Output { return None; }
+    let (gain, mute) = match edit {
+        Edit::Gain { .. } => (Some(strip.gain), None),
+        Edit::Mute { .. } => (None, Some(strip.mute)),
+        _ => return None,
+    };
+    Some(alixer_audio::OutputControl {
+        key: strip.output_key.clone()?, gain, mute, balance: strip.output_balance.clone(),
+    })
+}
+
 fn unix_seconds() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
@@ -486,8 +493,11 @@ fn serve_with_catalog(
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
+    let mut known_generation = None;
+    let mut line = String::new();
+    let mut write_buf = Vec::new();
     loop {
-        let mut line = String::new();
+        line.clear();
         let count = reader
             .by_ref()
             .take((MAX_FRAME + 1) as u64)
@@ -512,54 +522,48 @@ fn serve_with_catalog(
             let mut reply = Reply {
                 version: VERSION,
                 id: request.id,
-                revision: public
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("Snapshot lock poisoned"))?
-                    .scene
-                    .revision,
+                revision: public.revision.load(Ordering::Relaxed),
                 result,
             };
-            let mut frame = serde_json::to_vec(&reply)?;
-            if frame.len() + 1 > MAX_CATALOG_FRAME {
+            write_buf.clear();
+            serde_json::to_writer(&mut write_buf, &reply)?;
+            if write_buf.len() + 1 > MAX_CATALOG_FRAME {
                 reply.result = Err("Plugin catalog exceeds the 32 MiB response limit".into());
-                frame = serde_json::to_vec(&reply)?;
+                write_buf.clear();
+                serde_json::to_writer(&mut write_buf, &reply)?;
             }
-            stream.write_all(&frame)?;
-            stream.write_all(b"\n")?;
+            write_buf.push(b'\n');
+            stream.write_all(&write_buf)?;
             continue;
         }
         let subscribe = matches!(request.command, Command::Subscribe);
-        if subscribe {
-            if request.version != VERSION {
-                bail!("Unsupported protocol version");
-            }
-            let _subscription = Subscription::new(public.metering.clone());
-            loop {
-                let snapshot = public
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("Snapshot lock poisoned"))?
-                    .clone();
-                let reply = Reply {
-                    version: VERSION,
-                    id: request.id,
-                    revision: snapshot.scene.revision,
-                    result: Ok(Payload::Snapshot(snapshot)),
-                };
-                serde_json::to_writer(&mut stream, &reply)?;
-                stream.write_all(b"\n")?;
-                std::thread::sleep(Duration::from_millis(33));
-            }
+        if subscribe && request.version != VERSION { bail!("Unsupported protocol version"); }
+        let _subscription = subscribe.then(|| Subscription::new(public.metering.clone()));
+        let mut request = request;
+        if subscribe { request.command = Command::Snapshot; }
+        if !subscribe && matches!(request.command, Command::Snapshot) { public.metering.request(); }
+        loop {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let refreshing = matches!(request.command, Command::Snapshot);
+            tx.send(Incoming {
+                known_generation,
+                request: request.clone(),
+                reply: reply_tx,
+            })?;
+            let (reply, generation) = reply_rx.recv_timeout(Duration::from_secs(10))?;
+            if refreshing && reply.result.is_ok() { known_generation = Some(generation); }
+            write_reply(&mut stream, &mut write_buf, &reply)?;
+            if !subscribe { break; }
+            request.revision = Some(reply.revision);
+            std::thread::sleep(Duration::from_millis(100));
         }
-        if matches!(request.command, Command::Snapshot) {
-            public.metering.request();
-        }
-        let (reply_tx, reply_rx) = mpsc::channel();
-        tx.send(Incoming {
-            request,
-            reply: reply_tx,
-        })?;
-        let reply = reply_rx.recv_timeout(Duration::from_secs(10))?;
-        serde_json::to_writer(&mut stream, &reply)?;
-        stream.write_all(b"\n")?;
     }
+}
+
+fn write_reply(stream: &mut UnixStream, frame: &mut Vec<u8>, reply: &Reply) -> Result<()> {
+    frame.clear();
+    serde_json::to_writer(&mut *frame, reply)?;
+    frame.push(b'\n');
+    stream.write_all(frame)?;
+    Ok(())
 }

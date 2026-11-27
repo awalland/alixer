@@ -1,9 +1,180 @@
 use super::*;
 use alixer_core::effects::Effect;
+use std::{collections::HashMap, sync::Arc};
+
+#[derive(Clone, Debug)]
+pub(super) struct PortMeta {
+    pub symbol: String,
+    pub name: String,
+    pub input: bool,
+    pub audio: bool,
+    pub control: bool,
+    pub default: f32,
+    pub min: f32,
+    pub max: f32,
+    pub toggle: bool,
+    pub integer: bool,
+    pub logarithmic: bool,
+    pub unit: String,
+    pub choices: Vec<(f32, String)>,
+}
+
+impl PortMeta {
+    pub(super) fn from_value(v: &serde_json::Value) -> Self {
+        let symbol = v["symbol"].as_str().unwrap_or_default().to_owned();
+        let name = v["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&symbol)
+            .to_owned();
+        let num = |key: &str, fallback: f32| {
+            v[key].as_f64().map(|n| n as f32).unwrap_or(fallback)
+        };
+        let choices = v["choices"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|c| Some((c[0].as_f64()? as f32, c[1].as_str()?.to_owned())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            symbol,
+            name,
+            input: v["input"].as_bool().unwrap_or(false),
+            audio: v["audio"].as_bool().unwrap_or(false),
+            control: v["control"].as_bool().unwrap_or(false),
+            default: num("default", 0.0),
+            min: num("min", 0.0),
+            max: num("max", 1.0),
+            toggle: v["toggle"].as_bool().unwrap_or(false),
+            integer: v["integer"].as_bool().unwrap_or(false),
+            logarithmic: v["logarithmic"].as_bool().unwrap_or(false),
+            unit: v["unit"].as_str().unwrap_or_default().to_owned(),
+            choices,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct PluginMeta {
+    pub uri: String,
+    pub name: String,
+    pub ports: Vec<PortMeta>,
+    pub port_index: HashMap<String, usize>,
+    pub audio_inputs: usize,
+    pub audio_outputs: usize,
+    pub unsupported_empty: bool,
+    pub effect: Option<Effect>,
+    name_lower: String,
+    uri_lower: String,
+    effect_name_lower: Option<String>,
+}
+
+impl PluginMeta {
+    pub(super) fn from_value(v: &serde_json::Value) -> Option<Self> {
+        let uri = v["uri"].as_str()?.to_owned();
+        let name = v["name"].as_str().unwrap_or_default().to_owned();
+        let ports: Vec<PortMeta> = v["ports"]
+            .as_array()
+            .map(|arr| arr.iter().map(PortMeta::from_value).collect())
+            .unwrap_or_default();
+        let mut port_index = HashMap::with_capacity(ports.len());
+        let mut audio_inputs = 0;
+        let mut audio_outputs = 0;
+        for (i, port) in ports.iter().enumerate() {
+            if !port.symbol.is_empty() {
+                port_index.entry(port.symbol.clone()).or_insert(i);
+            }
+            if port.audio {
+                if port.input {
+                    audio_inputs += 1;
+                } else {
+                    audio_outputs += 1;
+                }
+            }
+        }
+        let unsupported_empty = v["unsupported"]
+            .as_array()
+            .is_some_and(|requirements| requirements.is_empty());
+        let effect = Effect::from_uri(&uri);
+        let name_lower = name.to_lowercase();
+        let uri_lower = uri.to_lowercase();
+        let effect_name_lower = effect.map(|e| e.name().to_lowercase());
+        Some(Self {
+            uri,
+            name,
+            ports,
+            port_index,
+            audio_inputs,
+            audio_outputs,
+            unsupported_empty,
+            effect,
+            name_lower,
+            uri_lower,
+            effect_name_lower,
+        })
+    }
+
+    pub(super) fn port(&self, symbol: &str) -> Option<&PortMeta> {
+        self.port_index.get(symbol).map(|&i| &self.ports[i])
+    }
+
+    fn matches(&self, channels: usize, query_lower: &str) -> bool {
+        self.effect.is_some()
+            && self.unsupported_empty
+            && self.audio_inputs == channels
+            && self.audio_outputs == channels
+            && (query_lower.is_empty()
+                || self.name_lower.contains(query_lower)
+                || self.uri_lower.contains(query_lower)
+                || self
+                    .effect_name_lower
+                    .as_ref()
+                    .is_some_and(|e| e.contains(query_lower)))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Catalog {
+    loaded: bool,
+    list: Vec<Arc<PluginMeta>>,
+    by_uri: BTreeMap<String, Arc<PluginMeta>>,
+}
+
+impl Catalog {
+    pub(super) fn from_value(value: &serde_json::Value) -> Self {
+        let Some(arr) = value.as_array() else {
+            return Self::default();
+        };
+        let mut list = Vec::with_capacity(arr.len());
+        let mut by_uri = BTreeMap::new();
+        for item in arr {
+            if let Some(meta) = PluginMeta::from_value(item) {
+                let arc = Arc::new(meta);
+                by_uri.insert(arc.uri.clone(), arc.clone());
+                list.push(arc);
+            }
+        }
+        Self {
+            loaded: true,
+            list,
+            by_uri,
+        }
+    }
+
+    pub(super) fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub(super) fn get(&self, uri: &str) -> Option<Arc<PluginMeta>> {
+        self.by_uri.get(uri).cloned()
+    }
+}
 
 impl App {
     pub(super) fn ensure_catalog(&mut self) {
-        if self.catalog.is_null() && !self.catalog_requested {
+        if !self.catalog.is_loaded() && !self.catalog_requested {
             self.send(Command::Plugins);
         }
     }
@@ -20,9 +191,9 @@ impl App {
             return effect.name().into();
         }
         self.catalog
-            .as_array()
-            .and_then(|plugins| plugins.iter().find(|p| p["uri"].as_str() == Some(uri)))
-            .and_then(|p| p["name"].as_str())
+            .by_uri
+            .get(uri)
+            .map(|p| p.name.as_str())
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| {
                 uri.rsplit(['/', '#'])
@@ -200,7 +371,7 @@ impl App {
                 {
                     self.send(Command::Plugins);
                 }
-                if self.catalog.is_null() {
+                if !self.catalog.is_loaded() {
                     ui.label(if self.catalog_error.is_empty() {
                         "Loading plugins…"
                     } else {
@@ -210,15 +381,15 @@ impl App {
                 if !self.catalog_error.is_empty() {
                     ui.colored_label(RED, &self.catalog_error);
                 }
-                let candidates: Vec<_> = self
+                let query_lower = self.filter.trim().to_lowercase();
+                let candidates: Vec<Arc<PluginMeta>> = self
                     .catalog
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|p| matches_plugin(p, strip.channels.len(), &self.filter))
+                    .list
+                    .iter()
+                    .filter(|p| p.matches(strip.channels.len(), &query_lower))
                     .cloned()
                     .collect();
-                if candidates.is_empty() && self.catalog.is_array() {
+                if candidates.is_empty() && self.catalog.is_loaded() {
                     ui.label(if strip.channels.len() > 2 {
                         "These effects support mono and stereo strips."
                     } else if !self.filter.trim().is_empty() {
@@ -233,8 +404,7 @@ impl App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for plugin in &candidates {
-                            let Some(uri) = plugin["uri"].as_str() else { continue; };
-                            let Some(effect) = Effect::from_uri(uri) else { continue; };
+                            let Some(effect) = plugin.effect else { continue; };
                             ui.group(|ui| {
                                 ui.horizontal(|ui| {
                                     ui.vertical(|ui| {
@@ -243,7 +413,7 @@ impl App {
                                         ui.label(RichText::new("LSP · LV2").small().color(DIM));
                                     });
                                     if ui.button(format!("Add {}", effect.name())).clicked() {
-                                        self.edit(Edit::AddInsert { strip: id, uri: uri.to_owned() });
+                                        self.edit(Edit::AddInsert { strip: id, uri: plugin.uri.clone() });
                                         self.plugin_picker = None;
                                     }
                                 });
@@ -257,30 +427,10 @@ impl App {
     }
 }
 
+#[cfg(test)]
 fn matches_plugin(plugin: &serde_json::Value, channels: usize, query: &str) -> bool {
-    let query = query.trim().to_lowercase();
-    let name = plugin["name"].as_str().unwrap_or_default();
-    let uri = plugin["uri"].as_str().unwrap_or_default();
-    let Some(ports) = plugin["ports"].as_array() else {
-        return false;
-    };
-    (name.to_lowercase().contains(&query)
-        || uri.to_lowercase().contains(&query)
-        || Effect::from_uri(uri).is_some_and(|e| e.name().to_lowercase().contains(&query)))
-        && Effect::from_uri(uri).is_some()
-        && plugin["unsupported"]
-            .as_array()
-            .is_some_and(|requirements| requirements.is_empty())
-        && ports
-            .iter()
-            .filter(|p| p["audio"] == true && p["input"] == true)
-            .count()
-            == channels
-        && ports
-            .iter()
-            .filter(|p| p["audio"] == true && p["input"] == false)
-            .count()
-            == channels
+    PluginMeta::from_value(plugin)
+        .is_some_and(|meta| meta.matches(channels, &query.trim().to_lowercase()))
 }
 
 #[cfg(test)]
@@ -305,7 +455,7 @@ mod tests {
     impl Harness {
         fn new(populated: bool) -> Self {
             let (mut app, commands) = test_app();
-            app.catalog = serde_json::json!([plugin()]);
+            app.catalog = Catalog::from_value(&serde_json::json!([plugin()]));
             app.catalog_requested = true;
             let mut strip = Strip::new("Music", StripKind::Stream, vec!["FL".into(), "FR".into()]);
             if populated {

@@ -295,6 +295,17 @@ pub enum Edit {
     },
 }
 
+impl Edit {
+    pub fn control_strip(&self) -> Option<Id> {
+        match self {
+            Self::Gain { strip, .. } | Self::Mute { strip, .. } | Self::Solo { strip, .. }
+            | Self::SetControl { strip, .. } => Some(*strip),
+            Self::SetAuxSend { source, .. } => Some(*source),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ModelError {
     #[error("unknown strip or insert")]
@@ -322,6 +333,17 @@ impl Scene {
         next.validate()?;
         next.revision = self.revision + 1;
         *self = next;
+        Ok(())
+    }
+    /// Apply a scalar change to an already validated scene. Each branch checks
+    /// its inputs before mutation and leaves the routing topology intact.
+    pub fn edit_control(&mut self, edit: Edit) -> Result<(), ModelError> {
+        if edit.control_strip().is_none() || matches!(&edit,
+            Edit::Gain { value, .. } | Edit::SetAuxSend { gain: Some(value), .. } if !valid_gain(*value)) {
+            return Err(ModelError::Invalid);
+        }
+        self.apply(edit)?;
+        self.revision += 1;
         Ok(())
     }
     fn apply(&mut self, edit: Edit) -> Result<(), ModelError> {
@@ -527,17 +549,18 @@ impl Scene {
         Ok(())
     }
     pub fn validate(&self) -> Result<(), ModelError> {
-        let ids: BTreeSet<_> = self.strips.iter().map(|s| s.id).collect();
-        if ids.len() != self.strips.len() {
-            return Err(ModelError::Invalid);
-        }
-        if self.strips.iter().filter(|s| s.kind == StripKind::SystemSounds).count() > 1 {
-            return Err(ModelError::Invalid);
-        }
-        let mut endpoints = BTreeSet::new();
-        for s in &self.strips {
-            if s.kind == StripKind::SystemSounds && (s.identity.is_some() || s.solo || !s.inserts.is_empty()) {
+        let mut strip_indices = BTreeMap::new();
+        let mut output_indices = BTreeMap::new();
+        let mut system_sounds = 0usize;
+        for (index, s) in self.strips.iter().enumerate() {
+            if strip_indices.insert(s.id, index).is_some() {
                 return Err(ModelError::Invalid);
+            }
+            if s.kind == StripKind::SystemSounds {
+                system_sounds += 1;
+                if system_sounds > 1 || s.identity.is_some() || s.solo || !s.inserts.is_empty() {
+                    return Err(ModelError::Invalid);
+                }
             }
             if s.output_balance
                 .iter()
@@ -564,7 +587,7 @@ impl Scene {
                     .as_ref()
                     .filter(|k| !k.is_empty())
                     .ok_or(ModelError::Invalid)?;
-                if !endpoints.insert(key) || s.solo {
+                if output_indices.insert(key.as_str(), index).is_some() || s.solo {
                     return Err(ModelError::Invalid);
                 }
             } else if s.output_key.is_some()
@@ -586,15 +609,18 @@ impl Scene {
             if !route_ids.insert(r.id) || !valid_gain(r.gain) {
                 return Err(ModelError::Invalid);
             }
-            let source = self.strip(r.source).ok_or(ModelError::Unknown)?;
-            if source.kind.terminal() || source.kind == StripKind::SystemSounds
+            let &source_idx = strip_indices.get(&r.source).ok_or(ModelError::Unknown)?;
+            let source = &self.strips[source_idx];
+            if source.kind.terminal()
+                || source.kind == StripKind::SystemSounds
                 || r.source_channel >= source.channels.len()
                 || r.target_channel >= 64
             {
                 return Err(ModelError::Invalid);
             }
             if let Destination::Bus(id) = r.destination {
-                let bus = self.strip(id).ok_or(ModelError::Unknown)?;
+                let &bus_idx = strip_indices.get(&id).ok_or(ModelError::Unknown)?;
+                let bus = &self.strips[bus_idx];
                 if !matches!(bus.kind, StripKind::Group | StripKind::Aux)
                     || r.target_channel >= bus.channels.len()
                 {
@@ -602,7 +628,7 @@ impl Scene {
                 }
             }
         }
-        self.order().map(|_| ())
+        self.order_indexed(&strip_indices, &output_indices).map(|_| ())
     }
     fn require_aux_send(&self, source: Id, aux: Id) -> Result<(), ModelError> {
         let input = self.strip(source).ok_or(ModelError::Unknown)?;
@@ -619,20 +645,61 @@ impl Scene {
         }
         Ok(())
     }
-    pub fn order(&self) -> Result<Vec<Id>, ModelError> {
-        let mut remaining: BTreeSet<_> = self.strips.iter().map(|s| s.id).collect();
-        let mut result = vec![];
-        while !remaining.is_empty() {
-            let ready = remaining.iter().copied().find(|id| {
-                !self.routes.iter().any(|r| {
-                    self.route_target(&r.destination) == Some(*id) && remaining.contains(&r.source)
-                })
-            });
-            let id = ready.ok_or(ModelError::Cycle)?;
-            remaining.remove(&id);
-            result.push(id);
+    fn order_indexed(
+        &self,
+        strip_indices: &BTreeMap<Id, usize>,
+        output_indices: &BTreeMap<&str, usize>,
+    ) -> Result<Vec<usize>, ModelError> {
+        let n = self.strips.len();
+        let mut in_degree = vec![0usize; n];
+        let mut outgoing = vec![Vec::<usize>::new(); n];
+        for r in &self.routes {
+            let Some(&source) = strip_indices.get(&r.source) else {
+                continue;
+            };
+            let target = match &r.destination {
+                Destination::Bus(id) => strip_indices.get(id).copied(),
+                Destination::Output(key) => output_indices.get(key.as_str()).copied(),
+            };
+            if let Some(target) = target {
+                outgoing[source].push(target);
+                in_degree[target] += 1;
+            }
+        }
+        // Deterministic UUID order matches the previous BTreeSet scan.
+        let mut ready: BTreeSet<(Id, usize)> = self
+            .strips
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| in_degree[*i] == 0)
+            .map(|(i, s)| (s.id, i))
+            .collect();
+        let mut result = Vec::with_capacity(n);
+        while let Some((_, i)) = ready.pop_first() {
+            result.push(i);
+            for &target in &outgoing[i] {
+                in_degree[target] -= 1;
+                if in_degree[target] == 0 {
+                    ready.insert((self.strips[target].id, target));
+                }
+            }
+        }
+        if result.len() != n {
+            return Err(ModelError::Cycle);
         }
         Ok(result)
+    }
+    pub fn order(&self) -> Result<Vec<Id>, ModelError> {
+        let strip_indices: BTreeMap<Id, usize> =
+            self.strips.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
+        let output_indices: BTreeMap<&str, usize> = self
+            .strips
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.output_key.as_deref().map(|key| (key, i)))
+            .collect();
+        let indices = self.order_indexed(&strip_indices, &output_indices)?;
+        Ok(indices.into_iter().map(|i| self.strips[i].id).collect())
     }
     pub fn audible(&self, strip: &Strip) -> bool {
         !strip.mute

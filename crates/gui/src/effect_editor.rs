@@ -1,20 +1,15 @@
 //! Dedicated editors for the curated LSP effects; no native plugin UI is loaded.
+use super::plugins::{PluginMeta, PortMeta};
 use super::*;
 use alixer_core::effects::Effect;
-use serde_json::Value;
 
 const GOLD: Color32 = Color32::from_rgb(238, 191, 113);
-fn number(port: &Value, key: &str, fallback: f32) -> f32 {
-    port[key].as_f64().map(|n| n as f32).unwrap_or(fallback)
-}
-pub(super) fn value(insert: &Insert, ports: &[Value], symbol: &str) -> f32 {
-    insert.controls.get(symbol).copied().unwrap_or_else(|| {
-        ports
-            .iter()
-            .find(|p| p["symbol"] == symbol)
-            .map(|p| number(p, "default", 0.0))
-            .unwrap_or(0.0)
-    })
+pub(super) fn value(insert: &Insert, plugin: &PluginMeta, symbol: &str) -> f32 {
+    insert
+        .controls
+        .get(symbol)
+        .copied()
+        .unwrap_or_else(|| plugin.port(symbol).map(|p| p.default).unwrap_or(0.0))
 }
 fn db(gain: f32) -> f32 {
     20.0 * gain.max(1e-9).log10()
@@ -83,11 +78,7 @@ impl App {
             self.selected_insert = None;
             return;
         };
-        let plugin = self
-            .catalog
-            .as_array()
-            .and_then(|p| p.iter().find(|p| p["uri"] == insert.uri))
-            .cloned();
+        let plugin = self.catalog.get(&insert.uri);
         let effect = Effect::from_uri(&insert.uri);
         let mut open = true;
         let screen = ctx.content_rect().shrink(8.0);
@@ -135,14 +126,11 @@ impl App {
                     }
                 });
                 ui.separator();
-                let Some(plugin) = &plugin else {
+                let Some(plugin) = plugin.as_deref() else {
                     ui.label("Effect metadata unavailable. Refresh the catalog to retry.");
                     if ui.button("Refresh plugin catalog").clicked() {
                         self.send(Command::Plugins);
                     }
-                    return;
-                };
-                let Some(ports) = plugin["ports"].as_array() else {
                     return;
                 };
                 egui::ScrollArea::vertical()
@@ -150,8 +138,8 @@ impl App {
                     .id_salt(("editor-scroll", insert_id))
                     .show(ui, |ui| {
                         if let Some(effect) = effect {
-                            if ports.iter().any(|p| p["symbol"] == "enabled")
-                                && value(insert, ports, "enabled") == 0.0
+                            if plugin.port("enabled").is_some()
+                                && value(insert, plugin, "enabled") == 0.0
                             {
                                 ui.horizontal(|ui| {
                                     ui.colored_label(
@@ -170,19 +158,20 @@ impl App {
                             }
                             self.effect_meters(ui, snapshot, insert, effect);
                             match effect {
-                                Effect::Equalizer => self.eq_editor(ui, strip_id, insert, ports),
+                                Effect::Equalizer => self.eq_editor(ui, strip_id, insert, plugin),
                                 Effect::Compressor | Effect::Limiter => self
-                                    .dynamics_editor(ui, strip_id, insert, ports, snapshot, effect),
+                                    .dynamics_editor(ui, strip_id, insert, plugin, snapshot, effect),
                             }
                             // Keep newly added DSP parameters accessible after plugin upgrades.
                             // Presentation-only and external-sidechain ports are intentionally omitted.
                             let known = known_symbols(effect);
-                            let remaining: Vec<_> = ports
+                            let remaining: Vec<&PortMeta> = plugin
+                                .ports
                                 .iter()
                                 .filter(|p| {
-                                    let symbol = p["symbol"].as_str().unwrap_or_default();
-                                    p["control"] == true
-                                        && p["input"] == true
+                                    let symbol = p.symbol.as_str();
+                                    p.control
+                                        && p.input
                                         && !housekeeping(symbol)
                                         && !external_sidechain(symbol)
                                         && !known.contains(&symbol)
@@ -202,7 +191,7 @@ impl App {
                             if !remaining.is_empty() {
                                 ui.collapsing("Additional processing controls", |ui| {
                                     for port in remaining {
-                                        self.effect_control(ui, strip_id, insert, ports, port);
+                                        self.effect_control(ui, strip_id, insert, plugin, port);
                                     }
                                 });
                             }
@@ -217,7 +206,7 @@ impl App {
                                 );
                                 if ui.button("Use internal input").clicked() {
                                     for symbol in ["in2lk", "lk2in", "lk2sc", "sct", "extsc"] {
-                                        if ports.iter().any(|p| p["symbol"] == symbol) {
+                                        if plugin.port(symbol).is_some() {
                                             self.edit(Edit::SetControl {
                                                 strip: strip_id,
                                                 insert: insert_id,
@@ -230,11 +219,8 @@ impl App {
                             }
                         } else {
                             ui.label(RichText::new("Legacy insert · generic controls").color(DIM));
-                            for port in ports
-                                .iter()
-                                .filter(|p| p["control"] == true && p["input"] == true)
-                            {
-                                self.effect_control(ui, strip_id, insert, ports, port);
+                            for port in plugin.ports.iter().filter(|p| p.control && p.input) {
+                                self.effect_control(ui, strip_id, insert, plugin, port);
                             }
                         }
                     });
@@ -248,7 +234,7 @@ impl App {
         ui: &mut egui::Ui,
         strip: Id,
         insert: &Insert,
-        ports: &[Value],
+        plugin: &PluginMeta,
         snapshot: &Snapshot,
         effect: Effect,
     ) {
@@ -296,14 +282,14 @@ impl App {
             }
         });
         ui.ctx().data_mut(|d| d.insert_temp(key, tab));
-        self.control_section(ui, strip, insert, ports, groups[tab].0, groups[tab].1);
+        self.control_section(ui, strip, insert, plugin, groups[tab].0, groups[tab].1);
     }
     fn control_section(
         &mut self,
         ui: &mut egui::Ui,
         strip: Id,
         insert: &Insert,
-        ports: &[Value],
+        plugin: &PluginMeta,
         title: &str,
         symbols: &[&str],
     ) {
@@ -321,8 +307,8 @@ impl App {
                 };
                 ui.label(RichText::new(title).size(17.0).color(MINT));
                 for symbol in symbols {
-                    if let Some(port) = ports.iter().find(|p| p["symbol"] == *symbol) {
-                        self.effect_control(ui, strip, insert, ports, port);
+                    if let Some(port) = plugin.port(symbol) {
+                        self.effect_control(ui, strip, insert, plugin, port);
                     }
                 }
             });
@@ -332,12 +318,12 @@ impl App {
         ui: &mut egui::Ui,
         strip: Id,
         insert: &Insert,
-        ports: &[Value],
-        port: &Value,
+        plugin: &PluginMeta,
+        port: &PortMeta,
     ) {
-        let symbol = port["symbol"].as_str().unwrap_or_default();
-        let metadata_name = port["name"].as_str().unwrap_or(symbol);
-        let name = if Effect::from_uri(&insert.uri) == Some(Effect::Equalizer) {
+        let symbol = port.symbol.as_str();
+        let metadata_name = port.name.as_str();
+        let name = if plugin.effect == Some(Effect::Equalizer) {
             match symbol.rsplit_once('_').map(|(prefix, _)| prefix) {
                 Some("ft") => "Filter type",
                 Some("fm") => "Filter algorithm",
@@ -353,10 +339,10 @@ impl App {
         } else {
             metadata_name
         };
-        let min = number(port, "min", 0.0);
-        let max = number(port, "max", 1.0).max(min);
-        let raw = value(insert, ports, symbol);
-        let unit = port["unit"].as_str().unwrap_or_default();
+        let min = port.min;
+        let max = port.max.max(min);
+        let raw = value(insert, plugin, symbol);
+        let unit = port.unit.as_str();
         let in_db = unit == "G";
         let mut shown = display_value(raw, in_db);
         let lo = display_value(min, in_db);
@@ -387,35 +373,29 @@ impl App {
                             },
                         );
                     }
-                    if port["toggle"] == true {
+                    if port.toggle {
                         let mut on = raw > 0.0;
                         changed = ui.checkbox(&mut on, "").changed();
                         shown = if on { 1.0 } else { 0.0 };
-                    } else if let Some(choices) =
-                        port["choices"].as_array().filter(|c| !c.is_empty())
-                    {
-                        let current = choices
+                    } else if !port.choices.is_empty() {
+                        let current = port
+                            .choices
                             .iter()
-                            .find(|c| c[0].as_f64().is_some_and(|v| (v as f32 - raw).abs() < 0.01))
-                            .and_then(|c| c[1].as_str())
-                            .map(str::to_owned)
+                            .find(|(v, _)| (*v - raw).abs() < 0.01)
+                            .map(|(_, label)| label.clone())
                             .unwrap_or_else(|| format!("{raw}"));
                         egui::ComboBox::from_id_salt("choice")
                             .selected_text(current)
                             .width(ui.available_width().min(220.0))
                             .truncate()
                             .show_ui(ui, |ui| {
-                                for choice in choices {
-                                    if let (Some(v), Some(label)) =
-                                        (choice[0].as_f64(), choice[1].as_str())
+                                for (v, label) in &port.choices {
+                                    if ui
+                                        .selectable_label((*v - raw).abs() < 0.01, label)
+                                        .clicked()
                                     {
-                                        if ui
-                                            .selectable_label((v as f32 - raw).abs() < 0.01, label)
-                                            .clicked()
-                                        {
-                                            shown = v as f32;
-                                            changed = true;
-                                        }
+                                        shown = *v;
+                                        changed = true;
                                     }
                                 }
                             });
@@ -424,9 +404,8 @@ impl App {
                             .logarithmic(
                                 !in_db
                                     && unit != "%"
-                                    && (port["logarithmic"] == true
-                                        || (Effect::from_uri(&insert.uri)
-                                            == Some(Effect::Equalizer)
+                                    && (port.logarithmic
+                                        || (plugin.effect == Some(Effect::Equalizer)
                                             && symbol.starts_with("q_"))),
                             )
                             .smallest_positive(if min > 0.0 { min as f64 } else { 0.01 })
@@ -457,7 +436,7 @@ impl App {
                                     }
                                 });
                         }
-                        if port["integer"] == true && !in_db {
+                        if port.integer && !in_db {
                             slider = slider.integer();
                         }
                         let response = ui.add(slider).on_hover_text(
@@ -465,12 +444,12 @@ impl App {
                         );
                         changed = response.changed();
                         if response.double_clicked() {
-                            let default = if Effect::from_uri(&insert.uri) == Some(Effect::Equalizer)
+                            let default = if plugin.effect == Some(Effect::Equalizer)
                                 && symbol.starts_with("q_")
                             {
                                 alixer_core::effects::DEFAULT_EQ_Q
                             } else {
-                                number(port, "default", 0.0)
+                                port.default
                             };
                             shown = display_value(default, in_db);
                             changed = true;
@@ -484,11 +463,11 @@ impl App {
                 strip,
                 insert: insert.id,
                 symbol: symbol.into(),
-                value: raw_value(shown, in_db && port["toggle"] != true, min, max),
+                value: raw_value(shown, in_db && !port.toggle, min, max),
             });
         }
     }
-    fn eq_editor(&mut self, ui: &mut egui::Ui, strip: Id, insert: &Insert, ports: &[Value]) {
+    fn eq_editor(&mut self, ui: &mut egui::Ui, strip: Id, insert: &Insert, plugin: &PluginMeta) {
         let selection = egui::Id::new(("eq-band", insert.id));
         let mut selected = ui
             .ctx()
@@ -553,14 +532,14 @@ impl App {
                 DIM,
             );
         }
-        eq_curve::draw(ui, plot, insert, ports, selected);
+        eq_curve::draw(ui, plot, insert, plugin, selected);
         for band in 0..8 {
             let f = format!("f_{band}");
             let g = format!("g_{band}");
             let q = format!("q_{band}");
-            let active = value(insert, ports, &format!("ft_{band}")) != 0.0
-                && value(insert, ports, &format!("xm_{band}")) == 0.0;
-            let point = position(value(insert, ports, &f), db(value(insert, ports, &g)));
+            let active = value(insert, plugin, &format!("ft_{band}")) != 0.0
+                && value(insert, plugin, &format!("xm_{band}")) == 0.0;
+            let point = position(value(insert, plugin, &f), db(value(insert, plugin, &g)));
             let response = ui.interact(
                 egui::Rect::from_center_size(point, Vec2::splat(24.0)),
                 ui.id().with(("eq-handle", insert.id, band)),
@@ -569,7 +548,7 @@ impl App {
             if response.clicked() || response.dragged() {
                 selected = band;
             }
-            if response.drag_started() && value(insert, ports, &format!("ft_{band}")) == 0.0 {
+            if response.drag_started() && value(insert, plugin, &format!("ft_{band}")) == 0.0 {
                 self.edit(Edit::SetControl {
                     strip,
                     insert: insert.id,
@@ -585,13 +564,12 @@ impl App {
                     let level =
                         ((plot.center().y - pointer.y) / plot.height() * 72.0).clamp(-36.0, 36.0);
                     for (symbol, raw) in [(&f, frequency), (&g, gain(level))] {
-                        if let Some(port) = ports.iter().find(|p| p["symbol"] == symbol.as_str()) {
+                        if let Some(port) = plugin.port(symbol) {
                             self.edit(Edit::SetControl {
                                 strip,
                                 insert: insert.id,
                                 symbol: symbol.clone(),
-                                value: raw
-                                    .clamp(number(port, "min", 0.0), number(port, "max", 1.0)),
+                                value: raw.clamp(port.min, port.max),
                             });
                         }
                     }
@@ -600,25 +578,27 @@ impl App {
             if response.hovered() {
                 let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                 if scroll != 0.0 {
-                    if let Some(port) = ports.iter().find(|p| p["symbol"] == q) {
+                    if let Some(port) = plugin.port(&q) {
                         self.edit(Edit::SetControl {
                             strip,
                             insert: insert.id,
-                            symbol: q,
-                            value: (value(insert, ports, &format!("q_{band}")) + scroll * 0.01)
-                                .clamp(number(port, "min", 0.0), number(port, "max", 100.0)),
+                            symbol: q.clone(),
+                            value: (value(insert, plugin, &q) + scroll * 0.01)
+                                .clamp(port.min, port.max),
                         });
                     }
                     ui.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
                 }
             }
-            response.on_hover_text(format!(
-                "Band {} · {:.0} Hz · {:+.1} dB{}",
-                band + 1,
-                value(insert, ports, &f),
-                db(value(insert, ports, &g)),
-                if active { "" } else { " · off / muted" }
-            ));
+            response.on_hover_ui(|ui| {
+                ui.label(format!(
+                    "Band {} · {:.0} Hz · {:+.1} dB{}",
+                    band + 1,
+                    value(insert, plugin, &f),
+                    db(value(insert, plugin, &g)),
+                    if active { "" } else { " · off / muted" }
+                ));
+            });
             let color = if selected == band {
                 GOLD
             } else if active {
@@ -656,7 +636,7 @@ impl App {
             ui,
             strip,
             insert,
-            ports,
+            plugin,
             &format!("Band {}", selected + 1),
             &refs,
         );
@@ -664,7 +644,7 @@ impl App {
             ui,
             strip,
             insert,
-            ports,
+            plugin,
             "Signal & processing",
             &["g_in", "g_out", "bal", "frqs", "mode", "decramp"],
         );
@@ -893,6 +873,7 @@ fn meter_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     #[test]
     fn gain_controls_roundtrip_including_silence_and_full_range() {
         for (min, max) in [(0.0, 1000.0), (0.01585, 63.09575), (0.001, 1.0)] {
@@ -927,7 +908,7 @@ mod tests {
                 state: None,
             };
             app.selected_insert = Some((strip.id, insert.id));
-            app.catalog = serde_json::json!([plugin]);
+            app.catalog = plugins::Catalog::from_value(&serde_json::json!([plugin]));
             app.catalog_requested = true;
             strip.inserts.push(insert);
             let snapshot = Snapshot {
@@ -1156,10 +1137,15 @@ mod tests {
             controls: BTreeMap::new(),
             state: None,
         };
-        let ports = vec![
-            serde_json::json!({"symbol":"cm", "name":"Compression mode", "control":true,"input":true,"default":0,"min":0,"max":2,"choices":[[0,"Downward"],[2,"Boosting"]]}),
-            serde_json::json!({"symbol":"at", "name":"Attack time", "control":true,"input":true,"default":20,"min":0,"max":2000}),
-        ];
+        let plugin = PluginMeta::from_value(&serde_json::json!({
+            "uri": insert.uri,
+            "name": "Compressor",
+            "ports": [
+                {"symbol":"cm", "name":"Compression mode", "control":true,"input":true,"default":0,"min":0,"max":2,"choices":[[0,"Downward"],[2,"Boosting"]]},
+                {"symbol":"at", "name":"Attack time", "control":true,"input":true,"default":20,"min":0,"max":2000}
+            ]
+        }))
+        .unwrap();
         for width in [300.0, 640.0] {
             let mut previous: Option<Vec<f32>> = None;
             for height in [400.0, 1200.0] {
@@ -1179,7 +1165,7 @@ mod tests {
                                 ui,
                                 strip,
                                 &insert,
-                                &ports,
+                                &plugin,
                                 "Controls",
                                 &["cm", "at"],
                             );

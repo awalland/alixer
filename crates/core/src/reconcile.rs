@@ -167,6 +167,15 @@ pub fn reconcile(
     let system = result.scene.strips.iter().find(|s| s.kind == StripKind::SystemSounds)
         .cloned().unwrap_or_else(|| Strip::new("System sounds", StripKind::SystemSounds, vec!["FL".into(), "FR".into()]));
     let mut claimed = BTreeSet::new();
+    let saved_ids: BTreeSet<Id> = saved.strips.iter().map(|s| s.id).collect();
+    let baseline_bound_ids: BTreeSet<Id> = baseline.bindings.values().copied().collect();
+    let baseline_streams: BTreeMap<(&str, &str), &StreamObservation> = baseline
+        .observation
+        .streams
+        .iter()
+        .map(|s| ((s.runtime.epoch.as_str(), s.runtime.serial.as_str()), s))
+        .collect();
+    let actual_outputs: BTreeSet<&str> = actual.outputs.iter().map(|o| o.key.as_str()).collect();
     let reserved: BTreeMap<Id, String> = actual
         .streams
         .iter()
@@ -175,6 +184,20 @@ pub fn reconcile(
             baseline.bindings.get(&key).map(|id| (*id, key))
         })
         .collect();
+    let mut returning_counts: BTreeMap<&Identity, usize> = BTreeMap::new();
+    for s in &actual.streams {
+        if s.identity.is_system_sound() {
+            continue;
+        }
+        let key = runtime_key(&s.runtime);
+        if !baseline
+            .bindings
+            .get(&key)
+            .is_some_and(|id| saved_ids.contains(id))
+        {
+            *returning_counts.entry(&s.identity).or_insert(0) += 1;
+        }
+    }
     for stream in &actual.streams {
         let key = runtime_key(&stream.runtime);
         if stream.identity.is_system_sound() {
@@ -185,7 +208,7 @@ pub fn reconcile(
             .bindings
             .get(&key)
             .copied()
-            .filter(|id| saved.strip(*id).is_some());
+            .filter(|id| saved_ids.contains(id));
         let available: Vec<_> = saved
             .strips
             .iter()
@@ -198,18 +221,14 @@ pub fn reconcile(
         let candidates: Vec<_> = available.iter().copied().filter(|id| !claimed.contains(id)).collect();
         // Surviving incarnations already have reserved strips. Only unmatched
         // streams compete for the remaining saved settings.
-        let returning = actual
-            .streams
-            .iter()
-            .filter(|s| s.identity == stream.identity
-                && !baseline.bindings.get(&runtime_key(&s.runtime))
-                    .is_some_and(|id| saved.strip(*id).is_some()))
-            .count();
+        let returning = returning_counts.get(&stream.identity).copied().unwrap_or(0);
         // Browsers can briefly overlap streams when seeking. Once the old node
         // disappears, prefer the sole recently observed candidate over older,
         // offline strips left by earlier overlaps.
-        let recent: Vec<_> = candidates.iter().copied()
-            .filter(|id| baseline.bindings.values().any(|bound| bound == id))
+        let recent: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|id| baseline_bound_ids.contains(id))
             .collect();
         let id = if let Some(id) = exact {
             id
@@ -249,13 +268,11 @@ pub fn reconcile(
             );
             continue;
         }
-        result.bindings.insert(key.clone(), id);
+        result.bindings.insert(key, id);
         result.external.insert(id, (stream.volume, stream.mute));
-        let previous = baseline
-            .observation
-            .streams
-            .iter()
-            .find(|s| runtime_key(&s.runtime) == key);
+        let previous = baseline_streams
+            .get(&(stream.runtime.epoch.as_str(), stream.runtime.serial.as_str()))
+            .copied();
         // A managed ingress, including shutdown parking, is not evidence of a user reroute.
         if stream.managed == Some(id)
             || stream
@@ -276,7 +293,7 @@ pub fn reconcile(
                     .targets
                     .iter()
                     .filter(|(n, _, _)| !n.starts_with("alixer."))
-                    .any(|(n, _, _)| !actual.outputs.iter().any(|o| &o.key == n));
+                    .any(|(n, _, _)| !actual_outputs.contains(n.as_str()));
                 if old_output_lost {
                     conflict(
                         &mut result.conflicts,

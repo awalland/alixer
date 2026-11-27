@@ -44,6 +44,8 @@ impl Delay {
 fn copy_gain(input: &[f32], output: &mut [f32], gain: f32) {
     if gain == 1.0 {
         output.copy_from_slice(input);
+    } else if gain == 0.0 {
+        output.fill(0.0);
     } else {
         for (dst, &src) in output.iter_mut().zip(input) {
             *dst = src * gain;
@@ -63,11 +65,17 @@ fn add_gain(input: &[f32], output: &mut [f32], gain: &mut f32, target: f32, step
         for (dst, &src) in output.iter_mut().zip(input) {
             *dst += src;
         }
-    } else {
+    } else if target != 0.0 {
         for (dst, &src) in output.iter_mut().zip(input) {
             *dst += src * target;
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum OutputHandle {
+    Strip(usize, usize),
+    External(usize),
 }
 
 fn source_and_target(buffers: &mut [Vec<Vec<f32>>], source: usize, target: usize) -> (&[Vec<f32>], &mut [Vec<f32>]) {
@@ -91,6 +99,7 @@ pub struct Processor {
     strip_indices: BTreeMap<Id, usize>,
     pre: Vec<Vec<Vec<f32>>>,
     post: Vec<Vec<Vec<f32>>>,
+    post_is_pre: Vec<bool>,
     gains: Vec<f32>,
     max_frames: usize,
     latencies: Vec<usize>,
@@ -98,6 +107,7 @@ pub struct Processor {
     external_groups: Vec<Vec<usize>>,
     latency_dirty: bool,
     latency_overflow: bool,
+    latency_compensation: bool,
     gain_envelope: Vec<f32>,
     delays: Vec<Option<Delay>>,
     route_delays: Vec<usize>,
@@ -105,6 +115,7 @@ pub struct Processor {
     route_indices: BTreeMap<Id, usize>,
     outputs: Vec<(String, usize, Vec<f32>)>,
     route_outputs: Vec<Option<usize>>,
+    solo_count: usize,
 }
 
 /// Index mappings prepared off the audio thread for a block-boundary handover.
@@ -115,13 +126,17 @@ pub struct RuntimeTransfer {
 
 impl Processor {
     pub fn prepare_transfer(&self, previous: &Scene) -> RuntimeTransfer {
+        let prev_strips: BTreeMap<Id, usize> =
+            previous.strips.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
+        let prev_routes: BTreeMap<Id, usize> =
+            previous.routes.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
         RuntimeTransfer {
             strips: self
                 .scene
                 .strips
                 .iter()
                 .enumerate()
-                .filter_map(|(new, s)| previous.strips.iter().position(|old| old.id == s.id).map(|old| (new, old)))
+                .filter_map(|(new, s)| prev_strips.get(&s.id).map(|&old| (new, old)))
                 .collect(),
             routes: self
                 .scene
@@ -129,17 +144,13 @@ impl Processor {
                 .iter()
                 .enumerate()
                 .filter_map(|(new, r)| {
-                    previous
-                        .routes
-                        .iter()
-                        .position(|old| {
-                            old.id == r.id
-                                && old.source == r.source
-                                && old.destination == r.destination
-                                && old.source_channel == r.source_channel
-                                && old.target_channel == r.target_channel
-                        })
-                        .map(|old| (new, old))
+                    let &old = prev_routes.get(&r.id)?;
+                    let prev = &previous.routes[old];
+                    (prev.source == r.source
+                        && prev.destination == r.destination
+                        && prev.source_channel == r.source_channel
+                        && prev.target_channel == r.target_channel)
+                        .then_some((new, old))
                 })
                 .collect(),
         }
@@ -157,35 +168,58 @@ impl Processor {
                 std::mem::swap(&mut self.delays[new], &mut previous.delays[old]);
             }
         }
-        self.latency_dirty = true;
+        self.latency_dirty = self.latency_compensation;
     }
 
     pub fn new(scene: Scene, max_frames: usize) -> Result<Self, ModelError> {
-        Self::compile(scene, max_frames, None)
+        Self::compile(scene, max_frames, None, true)
     }
     /// Keep saved indices stable for handovers, but allocate and process only
     /// present playback streams. Buses, hardware inputs and outputs stay live.
     pub fn new_active(scene: Scene, max_frames: usize, streams: &BTreeSet<Id>) -> Result<Self, ModelError> {
-        Self::compile(scene, max_frames, Some(streams))
+        Self::compile(scene, max_frames, Some(streams), true)
     }
-    fn compile(scene: Scene, max_frames: usize, streams: Option<&BTreeSet<Id>>) -> Result<Self, ModelError> {
+    /// Skip per-route 64 KiB delay-line storage when the compiled graph has no
+    /// non-terminal plugins that could ever report nonzero latency.
+    pub fn new_for_render(
+        scene: Scene,
+        max_frames: usize,
+        streams: Option<&BTreeSet<Id>>,
+        latency_compensation: bool,
+    ) -> Result<Self, ModelError> {
+        Self::compile(scene, max_frames, streams, latency_compensation)
+    }
+    fn compile(
+        scene: Scene,
+        max_frames: usize,
+        streams: Option<&BTreeSet<Id>>,
+        latency_compensation: bool,
+    ) -> Result<Self, ModelError> {
         scene.validate()?;
         let enabled = |s: &Strip| s.kind != StripKind::Stream || streams.is_none_or(|ids| ids.contains(&s.id));
-        let order = scene
-            .order()?
+        let strip_indices: BTreeMap<Id, usize> =
+            scene.strips.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
+        let output_indices: BTreeMap<&str, usize> = scene
+            .strips
             .iter()
-            .map(|id| scene.strips.iter().position(|s| s.id == *id).unwrap())
+            .enumerate()
+            .filter_map(|(i, s)| s.output_key.as_deref().map(|key| (key, i)))
+            .collect();
+        let order = scene
+            .order_indexed(&strip_indices, &output_indices)?
+            .into_iter()
             .filter(|&i| enabled(&scene.strips[i]))
             .collect();
         let routes: Vec<_> = scene
             .routes
             .iter()
             .map(|r| {
-                (
-                    scene.strips.iter().position(|s| s.id == r.source).unwrap(),
-                    scene.route_target(&r.destination).and_then(|id| scene.strips.iter().position(|s| s.id == id)),
-                    r.clone(),
-                )
+                let source = strip_indices[&r.source];
+                let target = match &r.destination {
+                    Destination::Bus(id) => strip_indices.get(id).copied(),
+                    Destination::Output(key) => output_indices.get(key.as_str()).copied(),
+                };
+                (source, target, r.clone())
             })
             .collect();
         let active_routes: Vec<_> = routes
@@ -223,14 +257,16 @@ impl Processor {
                 .collect()
         };
         let mut outputs: Vec<(String, usize, Vec<f32>)> = vec![];
+        let mut output_map: BTreeMap<(&str, usize), usize> = BTreeMap::new();
         let route_outputs = scene
             .routes
             .iter()
             .map(|r| {
                 if let Destination::Output(name) = &r.destination {
-                    let index = outputs.iter().position(|(key, ch, _)| key == name && *ch == r.target_channel).unwrap_or_else(|| {
+                    let index = *output_map.entry((name.as_str(), r.target_channel)).or_insert_with(|| {
+                        let idx = outputs.len();
                         outputs.push((name.clone(), r.target_channel, vec![0.0; max_frames]));
-                        outputs.len() - 1
+                        idx
                     });
                     Some(index)
                 } else {
@@ -238,26 +274,35 @@ impl Processor {
                 }
             })
             .collect();
+        let solo_count = scene.strips.iter().filter(|s| s.solo).count();
+        let delays = routes
+            .iter()
+            .map(|(source, target, _)| {
+                (latency_compensation
+                    && enabled(&scene.strips[*source])
+                    && target.is_none_or(|i| enabled(&scene.strips[i])))
+                    .then(Delay::new)
+            })
+            .collect();
         Ok(Self {
             pre: buffers(),
             post: buffers(),
+            post_is_pre: vec![false; scene.strips.len()],
             gains: vec![0.0; scene.strips.len()],
             latencies: vec![0; scene.strips.len()],
             arrival: vec![0; scene.strips.len()],
             external_groups: external_groups.into_values().collect(),
-            latency_dirty: true,
+            latency_dirty: latency_compensation,
             latency_overflow: false,
+            latency_compensation,
             gain_envelope: vec![0.0; max_frames],
-            delays: routes
-                .iter()
-                .map(|(source, target, _)| (enabled(&scene.strips[*source]) && target.is_none_or(|i| enabled(&scene.strips[i]))).then(Delay::new))
-                .collect(),
+            delays,
             route_delays: vec![0; scene.routes.len()],
             route_gains: scene.routes.iter().map(|r| r.gain).collect(),
             route_indices: scene.routes.iter().enumerate().map(|(i, r)| (r.id, i)).collect(),
             outputs,
             route_outputs,
-            strip_indices: scene.strips.iter().enumerate().map(|(i, s)| (s.id, i)).collect(),
+            strip_indices,
             scene,
             order,
             routes,
@@ -265,7 +310,31 @@ impl Processor {
             outgoing,
             incoming,
             max_frames,
+            solo_count,
         })
+    }
+    pub fn strip_index(&self, id: Id) -> Option<usize> {
+        self.strip_indices.get(&id).copied()
+    }
+    pub fn strip_active(&self, index: usize) -> bool {
+        self.pre.get(index).is_some_and(|b| !b.is_empty())
+    }
+    pub fn route_index(&self, id: Id) -> Option<usize> {
+        self.route_indices.get(&id).copied()
+    }
+    pub fn route_active(&self, index: usize) -> bool {
+        self.routes.get(index).is_some_and(|(source, target, _)| {
+            self.strip_active(*source) && target.is_none_or(|t| self.strip_active(t))
+        })
+    }
+    pub fn output_handle(&self, name: &str, channel: usize) -> Option<OutputHandle> {
+        if let Some(index) = self.scene.strips.iter().position(|s| s.output_key.as_deref() == Some(name)) {
+            return (channel < self.post[index].len()).then_some(OutputHandle::Strip(index, channel));
+        }
+        self.outputs
+            .iter()
+            .position(|(key, ch, _)| key == name && *ch == channel)
+            .map(OutputHandle::External)
     }
     pub fn clear(&mut self) {
         self.clear_frames(self.max_frames);
@@ -278,29 +347,63 @@ impl Processor {
             }
         }
     }
+    /// Clear only strips that accumulate routed signals (buses/outputs) or are
+    /// not overwritten by external inputs this block.
+    pub fn clear_frames_except(&mut self, frames: usize, overwritten: &[bool]) {
+        assert!(frames <= self.max_frames);
+        for &i in &self.order {
+            if overwritten.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            for channel in &mut self.pre[i] {
+                channel[..frames].fill(0.0);
+            }
+        }
+    }
     pub fn input(&mut self, strip: Id, channel: usize) -> Option<&mut [f32]> {
         let index = *self.strip_indices.get(&strip)?;
+        self.input_by_index(index, channel)
+    }
+    pub fn input_by_index(&mut self, index: usize, channel: usize) -> Option<&mut [f32]> {
         self.pre.get_mut(index)?.get_mut(channel).map(Vec::as_mut_slice)
     }
     pub fn set_controls(&mut self, id: Id, gain: f32, mute: bool, solo: bool) {
         if let Some(&i) = self.strip_indices.get(&id) {
-            let s = &mut self.scene.strips[i];
-            s.gain = gain;
-            s.mute = mute;
-            s.solo = solo;
+            self.set_controls_by_index(i, gain, mute, solo);
         }
     }
-    pub fn set_route_controls(&mut self, id: Id, gain: f32, tap: Tap) {
-        if let Some(index) = self.route_indices.get(&id) {
-            let route = &mut self.routes[*index].2;
-            route.gain = gain;
-            route.tap = tap;
+    pub fn set_controls_by_index(&mut self, i: usize, gain: f32, mute: bool, solo: bool) {
+        let s = &mut self.scene.strips[i];
+        if s.solo != solo {
+            if solo {
+                self.solo_count += 1;
+            } else {
+                self.solo_count -= 1;
+            }
         }
+        s.gain = gain;
+        s.mute = mute;
+        s.solo = solo;
+    }
+    pub fn set_route_controls(&mut self, id: Id, gain: f32, tap: Tap) {
+        if let Some(&index) = self.route_indices.get(&id) {
+            self.set_route_controls_by_index(index, gain, tap);
+        }
+    }
+    pub fn set_route_controls_by_index(&mut self, index: usize, gain: f32, tap: Tap) {
+        let route = &mut self.routes[index].2;
+        route.gain = gain;
+        route.tap = tap;
     }
     pub fn set_latency(&mut self, id: Id, samples: usize) {
         if let Some(&i) = self.strip_indices.get(&id) {
-            if self.latencies[i] != samples {
-                self.latencies[i] = samples;
+            self.set_latency_by_index(i, samples);
+        }
+    }
+    pub fn set_latency_by_index(&mut self, i: usize, samples: usize) {
+        if self.latencies[i] != samples {
+            self.latencies[i] = samples;
+            if self.latency_compensation {
                 self.latency_dirty = true;
             }
         }
@@ -309,9 +412,12 @@ impl Processor {
         self.latency_overflow
     }
     pub fn process(&mut self, frames: usize, rate: f32) {
-        self.process_with(frames, rate, |_, _, _| {});
+        self.process_indexed(frames, rate, |_, _, _, _| {});
     }
     pub fn process_with(&mut self, frames: usize, rate: f32, mut effect: impl FnMut(Id, &mut [Vec<f32>], usize)) {
+        self.process_indexed(frames, rate, |_, id, channels, frames| effect(id, channels, frames));
+    }
+    pub fn process_indexed(&mut self, frames: usize, rate: f32, mut effect: impl FnMut(usize, Id, &mut [Vec<f32>], usize)) {
         assert!(frames <= self.max_frames);
         for (_, _, buffer) in &mut self.outputs {
             buffer[..frames].fill(0.0);
@@ -319,11 +425,11 @@ impl Processor {
         if self.latency_dirty {
             self.update_latency();
         }
-        let any_solo = self.scene.strips.iter().any(|s| s.solo);
+        let any_solo = self.solo_count > 0;
         let step = 1.0 / (rate * 0.005).max(1.0);
         for &i in &self.order {
             let strip = &self.scene.strips[i];
-            effect(strip.id, &mut self.pre[i], frames);
+            effect(i, strip.id, &mut self.pre[i], frames);
             // Output gain/mute belong to the device. Keep DSP and its meters pre-device.
             let audible = strip.kind == StripKind::Output || (!strip.mute && (!matches!(strip.kind, StripKind::Stream | StripKind::Input) || !any_solo || strip.solo));
             let target = if strip.kind == StripKind::Output {
@@ -339,15 +445,25 @@ impl Processor {
                 self.gain_envelope[ramp] = self.gains[i];
                 ramp += 1;
             }
-            for (input, output) in self.pre[i].iter_mut().zip(&mut self.post[i]) {
-                if !audible {
+            if !audible {
+                self.post_is_pre[i] = false;
+                for (input, output) in self.pre[i].iter_mut().zip(&mut self.post[i]) {
                     input[..frames].fill(0.0);
+                    output[..frames].fill(0.0);
                 }
-                for ((dst, &src), &gain) in output[..ramp].iter_mut().zip(input[..ramp].iter()).zip(&self.gain_envelope[..ramp]) {
-                    *dst = src * gain;
+            } else if ramp == 0 && target == 1.0 {
+                // Unity steady-state: pre[i] is immutable for the rest of this block.
+                self.post_is_pre[i] = true;
+            } else {
+                self.post_is_pre[i] = false;
+                for (input, output) in self.pre[i].iter_mut().zip(&mut self.post[i]) {
+                    for ((dst, &src), &gain) in output[..ramp].iter_mut().zip(input[..ramp].iter()).zip(&self.gain_envelope[..ramp]) {
+                        *dst = src * gain;
+                    }
+                    copy_gain(&input[ramp..frames], &mut output[ramp..frames], target);
                 }
-                copy_gain(&input[ramp..frames], &mut output[ramp..frames], target);
             }
+            let post_is_pre = self.post_is_pre[i];
             for &index in &self.outgoing[i] {
                 let (_, target, route) = &self.routes[index];
                 let (pre, output) = if let Some(target) = *target {
@@ -359,16 +475,21 @@ impl Processor {
                 };
                 let input = match route.tap {
                     Tap::Pre => &pre[route.source_channel][..frames],
+                    Tap::Post if post_is_pre => &pre[route.source_channel][..frames],
                     Tap::Post => &self.post[i][route.source_channel][..frames],
                 };
-                self.delays[index].as_mut().expect("active route has delay storage").mix(
-                    input,
-                    output,
-                    self.route_delays[index].min(MAX_DELAY),
-                    &mut self.route_gains[index],
-                    route.gain,
-                    step,
-                );
+                if let Some(delay) = self.delays[index].as_mut() {
+                    delay.mix(
+                        input,
+                        output,
+                        self.route_delays[index].min(MAX_DELAY),
+                        &mut self.route_gains[index],
+                        route.gain,
+                        step,
+                    );
+                } else {
+                    add_gain(input, output, &mut self.route_gains[index], route.gain, step);
+                }
             }
         }
     }
@@ -394,31 +515,50 @@ impl Processor {
         self.latency_overflow = self.active_routes.iter().any(|&i| self.route_delays[i] > MAX_DELAY);
         self.latency_dirty = false;
     }
+    fn strip_post(&self, index: usize) -> &[Vec<f32>] {
+        if self.post_is_pre[index] {
+            &self.pre[index]
+        } else {
+            &self.post[index]
+        }
+    }
     pub fn output(&self, name: &str, channel: usize, output: &mut [f32]) {
-        output.fill(0.0);
         if self.latency_overflow() {
+            output.fill(0.0);
             return;
         }
-        if let Some(index) = self.scene.strips.iter().position(|s| s.output_key.as_deref() == Some(name)) {
-            if let Some(buffer) = self.post[index].get(channel) {
-                output.copy_from_slice(&buffer[..output.len()]);
-            }
+        if let Some(handle) = self.output_handle(name, channel) {
+            self.output_by_handle(handle, output);
+        } else {
+            output.fill(0.0);
+        }
+    }
+    pub fn output_by_handle(&self, handle: OutputHandle, output: &mut [f32]) {
+        if self.latency_overflow() {
+            output.fill(0.0);
             return;
         }
-        if let Some((_, _, buffer)) = self.outputs.iter().find(|(key, ch, _)| key == name && *ch == channel) {
-            output.copy_from_slice(&buffer[..output.len()]);
-        }
+        let buffer = match handle {
+            OutputHandle::Strip(index, channel) => &self.strip_post(index)[channel],
+            OutputHandle::External(index) => &self.outputs[index].2,
+        };
+        output.copy_from_slice(&buffer[..output.len()]);
     }
     pub fn peak(&self, id: Id, frames: usize) -> f32 {
         self.strip_indices
             .get(&id)
-            .map(|&i| self.post[i].iter().flat_map(|c| c[..frames].iter()).fold(0.0_f32, |p, v| p.max(v.abs())))
+            .map(|&i| self.strip_post(i).iter().flat_map(|c| c[..frames].iter()).fold(0.0_f32, |p, v| p.max(v.abs())))
             .unwrap_or(0.0)
     }
     pub fn channel_peak(&self, id: Id, channel: usize, frames: usize) -> f32 {
         self.strip_indices
             .get(&id)
-            .and_then(|&i| self.post[i].get(channel))
+            .map(|&i| self.channel_peak_by_index(i, channel, frames))
+            .unwrap_or(0.0)
+    }
+    pub fn channel_peak_by_index(&self, i: usize, channel: usize, frames: usize) -> f32 {
+        self.strip_post(i)
+            .get(channel)
             .map(|b| b[..frames].iter().fold(0.0_f32, |p, v| p.max(v.abs())))
             .unwrap_or(0.0)
     }
@@ -427,7 +567,7 @@ impl Processor {
             .strips
             .iter()
             .enumerate()
-            .map(|(i, s)| (s.id, self.post[i].iter().flatten().fold(0.0_f32, |p, v| p.max(v.abs()))))
+            .map(|(i, s)| (s.id, self.strip_post(i).iter().flatten().fold(0.0_f32, |p, v| p.max(v.abs()))))
             .collect()
     }
 }

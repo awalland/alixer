@@ -10,6 +10,8 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
+    io::{Read, Write, ErrorKind},
+    os::unix::net::UnixStream,
     rc::Rc,
     sync::{
         Arc,
@@ -25,7 +27,6 @@ pub struct Apply {
     pub bindings: BTreeMap<String, Id>,
     pub suspended: BTreeSet<Id>,
     pub state_dir: PathBuf,
-    pub output_controls: Vec<OutputControl>,
 }
 #[derive(Clone, Debug)]
 pub struct OutputControl {
@@ -84,7 +85,7 @@ pub struct PluginState {
 }
 #[derive(Clone, Debug)]
 pub struct Update {
-    pub observation: Observation,
+    pub observation: Arc<Observation>,
     pub status: String,
     pub peaks: Vec<(Id, f32)>,
     pub channel_peaks: Vec<(Id, Vec<f32>)>,
@@ -162,14 +163,62 @@ mod metering_tests {
         assert!(metering.enabled());
     }
 }
+pub enum Command {
+    Apply(Apply),
+    Controls(Controls),
+}
+
+#[derive(Clone)]
+pub enum Controls {
+    Routes(Vec<Route>),
+    Strip { strip: Strip, device: Option<OutputControl> },
+}
+
+impl Controls {
+    pub fn apply_to(self, scene: &mut Scene) {
+        match self {
+            Self::Strip { strip, .. } => {
+                if let Some(saved) = scene.strips.iter_mut().find(|s| s.id == strip.id) {
+                    *saved = strip;
+                }
+            }
+            Self::Routes(routes) => {
+                for route in routes {
+                    if let Some(saved) = scene.routes.iter_mut().find(|r| r.id == route.id) {
+                        *saved = route;
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub struct Backend {
-    pub commands: mpsc::Sender<Apply>,
+    commands: mpsc::Sender<Command>,
+    wake: UnixStream,
     pub updates: mpsc::Receiver<Update>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<Vec<PluginState>>>,
 }
 impl Backend {
-    pub fn start(metering: Arc<Metering>) -> Self {
+    pub fn send(&self, command: Command) -> Result<()> {
+        let needs_wake = !matches!(command, Command::Apply(_));
+        self.commands.send(command)?;
+        if !needs_wake { return Ok(()); }
+        loop {
+            match (&self.wake).write(&[1]) {
+                Ok(_) => return Ok(()),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    pub fn start(metering: Arc<Metering>) -> Result<Self> {
+        let (wake, reader) = UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
+        reader.set_nonblocking(true)?;
         let (commands, rx) = mpsc::channel();
         let (tx, updates) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -180,11 +229,11 @@ impl Backend {
                 if stopping.load(Ordering::Acquire) {
                     return vec![];
                 }
-                match run(rx.clone(), tx.clone(), stopping.clone(), metering.clone()) {
+                match run(&reader, rx.clone(), tx.clone(), stopping.clone(), metering.clone()) {
                     Ok(states) => return states,
                     Err(e) => {
                         let _ = tx.send(Update {
-                            observation: Observation::default(),
+                            observation: Arc::default(),
                             status: format!("Disconnected: {e:#}"),
                             peaks: vec![],
                             channel_peaks: vec![],
@@ -196,12 +245,13 @@ impl Backend {
                 std::thread::sleep(Duration::from_secs(1));
             }
         });
-        Self {
+        Ok(Self {
             commands,
+            wake,
             updates,
             stop,
             thread: Some(thread),
-        }
+        })
     }
     pub fn shutdown(&mut self) -> Vec<PluginState> {
         self.stop.store(true, Ordering::Release);
@@ -216,9 +266,18 @@ impl Drop for Backend {
         self.stop.store(true, Ordering::Release);
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ObjectKind {
+    #[default]
+    Other,
+    Node,
+    Port,
+    Link,
+    Metadata,
+}
 #[derive(Clone, Default)]
 struct Raw {
-    kind: String,
+    kind: ObjectKind,
     props: BTreeMap<String, String>,
     running: bool,
     idle_after: Option<Instant>,
@@ -226,11 +285,56 @@ struct Raw {
     mute: bool,
     channel_volumes: Vec<f32>,
     control_revision: u64,
+    // Pre-parsed numeric properties to avoid repeated string parsing on Graph queries.
+    node_id: Option<u32>,
+    port_id: Option<u32>,
+    port_out: Option<bool>,
+    link_output_node: Option<u32>,
+    link_input_node: Option<u32>,
+    link_output_port: Option<u32>,
+    link_input_port: Option<u32>,
+}
+impl Raw {
+    fn refresh_parsed(&mut self) {
+        self.node_id = self.props.get("node.id").and_then(|s| s.parse().ok());
+        self.port_id = self.props.get("port.id").and_then(|s| s.parse().ok());
+        self.port_out = self
+            .props
+            .get("port.direction")
+            .and_then(|d| match d.as_str() {
+                "out" => Some(true),
+                "in" => Some(false),
+                _ => None,
+            });
+        self.link_output_node = self
+            .props
+            .get("link.output.node")
+            .and_then(|s| s.parse().ok());
+        self.link_input_node = self
+            .props
+            .get("link.input.node")
+            .and_then(|s| s.parse().ok());
+        self.link_output_port = self
+            .props
+            .get("link.output.port")
+            .and_then(|s| s.parse().ok());
+        self.link_input_port = self
+            .props
+            .get("link.input.port")
+            .and_then(|s| s.parse().ok());
+    }
 }
 #[derive(Default)]
 struct Graph {
     dirty: bool,
     objects: BTreeMap<u32, Raw>,
+    nodes_by_name: BTreeMap<String, u32>,
+    nodes_by_serial: BTreeMap<String, u32>,
+    ports_by_node: BTreeMap<(u32, bool), Vec<u32>>,
+    links_by_input_node: BTreeMap<u32, Vec<u32>>,
+    links_by_output_node: BTreeMap<u32, Vec<u32>>,
+    node_links: BTreeMap<(u32, u32), usize>,
+    port_links: BTreeMap<(u32, u32), usize>,
     epoch: String,
     targets: BTreeMap<u32, String>,
     playback_targets: BTreeMap<u32, String>,
@@ -238,8 +342,121 @@ struct Graph {
     system_targets: BTreeMap<u32, String>,
     system_ready: BTreeMap<u32, String>,
     saved_targets: Option<String>,
+    metadata_replaced: bool,
 }
 impl Graph {
+    fn index_object(&mut self, id: u32, raw: &Raw) {
+        match raw.kind {
+            ObjectKind::Node => {
+                if let Some(name) = raw.props.get("node.name") {
+                    self.nodes_by_name.insert(name.clone(), id);
+                }
+                if let Some(serial) = raw.props.get("object.serial") {
+                    self.nodes_by_serial.insert(serial.clone(), id);
+                }
+            }
+            ObjectKind::Port => {
+                if let (Some(node), Some(out)) = (raw.node_id, raw.port_out) {
+                    self.ports_by_node.entry((node, out)).or_default().push(id);
+                }
+            }
+            ObjectKind::Link => {
+                if let Some(target) = raw.link_input_node {
+                    self.links_by_input_node.entry(target).or_default().push(id);
+                }
+                if let Some(source) = raw.link_output_node {
+                    self.links_by_output_node.entry(source).or_default().push(id);
+                }
+                if let (Some(src), Some(dst)) = (raw.link_output_node, raw.link_input_node) {
+                    *self.node_links.entry((src, dst)).or_insert(0) += 1;
+                }
+                if let (Some(sp), Some(tp)) = (raw.link_output_port, raw.link_input_port) {
+                    *self.port_links.entry((sp, tp)).or_insert(0) += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    fn unindex_object(&mut self, id: u32, raw: &Raw) {
+        match raw.kind {
+            ObjectKind::Node => {
+                if let Some(name) = raw.props.get("node.name") {
+                    if self.nodes_by_name.get(name) == Some(&id) {
+                        self.nodes_by_name.remove(name);
+                    }
+                }
+                if let Some(serial) = raw.props.get("object.serial") {
+                    if self.nodes_by_serial.get(serial) == Some(&id) {
+                        self.nodes_by_serial.remove(serial);
+                    }
+                }
+            }
+            ObjectKind::Port => {
+                if let (Some(node), Some(out)) = (raw.node_id, raw.port_out) {
+                    if let Some(list) = self.ports_by_node.get_mut(&(node, out)) {
+                        list.retain(|&p| p != id);
+                        if list.is_empty() {
+                            self.ports_by_node.remove(&(node, out));
+                        }
+                    }
+                }
+            }
+            ObjectKind::Link => {
+                if let Some(target) = raw.link_input_node {
+                    if let Some(list) = self.links_by_input_node.get_mut(&target) {
+                        list.retain(|&l| l != id);
+                        if list.is_empty() {
+                            self.links_by_input_node.remove(&target);
+                        }
+                    }
+                }
+                if let Some(source) = raw.link_output_node {
+                    if let Some(list) = self.links_by_output_node.get_mut(&source) {
+                        list.retain(|&l| l != id);
+                        if list.is_empty() {
+                            self.links_by_output_node.remove(&source);
+                        }
+                    }
+                }
+                if let (Some(src), Some(dst)) = (raw.link_output_node, raw.link_input_node) {
+                    if let Some(count) = self.node_links.get_mut(&(src, dst)) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            self.node_links.remove(&(src, dst));
+                        }
+                    }
+                }
+                if let (Some(sp), Some(tp)) = (raw.link_output_port, raw.link_input_port) {
+                    if let Some(count) = self.port_links.get_mut(&(sp, tp)) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            self.port_links.remove(&(sp, tp));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn insert_object(&mut self, id: u32, mut raw: Raw) {
+        if let Some(old) = self.objects.remove(&id) {
+            self.unindex_object(id, &old);
+        }
+        raw.refresh_parsed();
+        self.index_object(id, &raw);
+        self.objects.insert(id, raw);
+    }
+    fn remove_object(&mut self, id: u32) -> Option<Raw> {
+        let removed = self.objects.remove(&id)?;
+        self.unindex_object(id, &removed);
+        Some(removed)
+    }
+    fn node_by_name(&self, name: &str) -> Option<u32> {
+        self.nodes_by_name.get(name).copied()
+    }
+    fn node_by_serial(&self, serial: &str) -> Option<u32> {
+        self.nodes_by_serial.get(serial).copied()
+    }
     fn expire_activity(&mut self, now: Instant) {
         for node in self.objects.values_mut() {
             if node.idle_after.is_some_and(|deadline| now >= deadline) {
@@ -251,88 +468,76 @@ impl Graph {
     /// A retained ingress may outlive its application, or contain a paused
     /// stream. Its monitor must not drive the mixer just because it still exists.
     fn has_running_source(&self, target: u32) -> bool {
-        self.objects.values().any(|link| {
-            link.kind == "Link"
-                && link.props.get("link.input.node").and_then(|s| s.parse::<u32>().ok()) == Some(target)
-                && link.props.get("link.output.node").and_then(|s| s.parse::<u32>().ok())
+        self.links_by_input_node.get(&target).is_some_and(|links| {
+            links.iter().any(|link_id| {
+                self.objects
+                    .get(link_id)
+                    .and_then(|link| link.link_output_node)
                     .and_then(|source| self.objects.get(&source))
                     .is_some_and(|source| source.running || source.idle_after.is_some())
+            })
         })
     }
     /// Paused streams still own their sink. Only collect endpoints with no
     /// incoming links, independently of the nodes' running/suspended state.
     fn has_incoming_link(&self, target: u32) -> bool {
-        self.objects.values().any(|link| {
-            link.kind == "Link"
-                && link.props.get("link.input.node").and_then(|s| s.parse::<u32>().ok())
-                    == Some(target)
-        })
+        self.links_by_input_node
+            .get(&target)
+            .is_some_and(|links| !links.is_empty())
     }
     fn unused_playback_ingresses(&self, needed: &BTreeSet<String>) -> Vec<(u32, String)> {
-        self.objects.iter().filter_map(|(&id, node)| {
-            let name = node.props.get("node.name")?;
-            (node.kind == "Node"
-                && node.props.get("media.class").map(String::as_str) == Some("Audio/Sink")
-                && (name.starts_with("alixer.input.") || name.starts_with("lixer.input."))
-                && !needed.contains(name)
-                && !self.has_incoming_link(id))
+        self.objects
+            .iter()
+            .filter_map(|(&id, node)| {
+                if node.kind != ObjectKind::Node {
+                    return None;
+                }
+                let name = node.props.get("node.name")?;
+                (node.props.get("media.class").map(String::as_str) == Some("Audio/Sink")
+                    && (name.starts_with("alixer.input.") || name.starts_with("lixer.input."))
+                    && !needed.contains(name)
+                    && !self.has_incoming_link(id))
                 .then(|| (id, name.clone()))
-        }).collect()
+            })
+            .collect()
     }
     fn has_link(&self, source: u32, target: u32) -> bool {
-        self.objects.values().any(|o| {
-            o.kind == "Link"
-                && o.props
-                    .get("link.output.node")
-                    .and_then(|v| v.parse::<u32>().ok())
-                    == Some(source)
-                && o.props
-                    .get("link.input.node")
-                    .and_then(|v| v.parse::<u32>().ok())
-                    == Some(target)
-        })
+        self.node_links.contains_key(&(source, target))
     }
     fn has_port_link(&self, source: u32, target: u32) -> bool {
-        self.objects.values().any(|o| o.kind == "Link"
-            && o.props.get("link.output.port").and_then(|v| v.parse::<u32>().ok()) == Some(source)
-            && o.props.get("link.input.port").and_then(|v| v.parse::<u32>().ok()) == Some(target))
+        self.port_links.contains_key(&(source, target))
     }
     fn ports(&self, node: u32, output: bool) -> Vec<(u32, String, String)> {
-        let mut ports: Vec<_> = self
-            .objects
+        let Some(ids) = self.ports_by_node.get(&(node, output)) else {
+            return vec![];
+        };
+        let mut ports: Vec<_> = ids
             .iter()
-            .filter(|(_, o)| {
-                o.kind == "Port"
-                    && o.props.get("node.id").and_then(|s| s.parse::<u32>().ok()) == Some(node)
-                    && o.props.get("port.direction").map(String::as_str)
-                        == Some(if output { "out" } else { "in" })
-            })
-            .map(|(id, o)| {
-                (
+            .filter_map(|id| {
+                let o = self.objects.get(id)?;
+                Some((
                     *id,
+                    o.port_id.unwrap_or(*id),
                     o.props.get("port.name").cloned().unwrap_or_default(),
                     o.props
                         .get("audio.channel")
                         .cloned()
                         .unwrap_or_else(|| "MONO".into()),
-                )
+                ))
             })
             .collect();
         // Global registry IDs can be reused in the opposite order after hotplug.
         // The node-local port ID defines the channel order.
-        ports.sort_by_key(|(id, _, _)| {
-            self.objects
-                .get(id)
-                .and_then(|o| o.props.get("port.id"))
-                .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or(*id)
-        });
+        ports.sort_by_key(|(_, local_id, _, _)| *local_id);
         ports
+            .into_iter()
+            .map(|(id, _, name, channel)| (id, name, channel))
+            .collect()
     }
     fn observation(&self) -> Observation {
         let mut result = Observation::default();
         for (&id, node) in &self.objects {
-            if node.kind != "Node" {
+            if node.kind != ObjectKind::Node {
                 continue;
             }
             let name = node.props.get("node.name").cloned().unwrap_or_default();
@@ -394,48 +599,37 @@ impl Graph {
                 }
                 let mut targets = vec![];
                 let mut managed = None;
-                for link in self.objects.values().filter(|o| o.kind == "Link") {
-                    if link
-                        .props
-                        .get("link.output.node")
-                        .and_then(|s| s.parse::<u32>().ok())
-                        != Some(id)
-                    {
-                        continue;
-                    }
-                    let Some(target) = link
-                        .props
-                        .get("link.input.node")
-                        .and_then(|s| s.parse::<u32>().ok())
-                    else {
-                        continue;
-                    };
-                    if let Some(sink) = self.objects.get(&target) {
-                        let key = sink.props.get("node.name").cloned().unwrap_or_default();
-                        managed = sink
-                            .props
-                            .get("alixer.strip")
-                            .or_else(|| sink.props.get("lixer.strip"))
-                            .and_then(|s| s.parse().ok())
-                            .or(managed);
-                        let source_port = link
-                            .props
-                            .get("link.output.port")
-                            .and_then(|s| s.parse::<u32>().ok());
-                        let target_port = link
-                            .props
-                            .get("link.input.port")
-                            .and_then(|s| s.parse::<u32>().ok());
-                        let sc = ports
-                            .iter()
-                            .position(|p| Some(p.0) == source_port)
-                            .unwrap_or(0);
-                        let tc = self
-                            .ports(target, false)
-                            .iter()
-                            .position(|p| Some(p.0) == target_port)
-                            .unwrap_or(0);
-                        targets.push((key, sc, tc));
+                if let Some(link_ids) = self.links_by_output_node.get(&id) {
+                    let mut cached_target_ports: BTreeMap<u32, Vec<(u32, String, String)>> =
+                        BTreeMap::new();
+                    for link_id in link_ids {
+                        let Some(link) = self.objects.get(link_id) else {
+                            continue;
+                        };
+                        let Some(target) = link.link_input_node else {
+                            continue;
+                        };
+                        if let Some(sink) = self.objects.get(&target) {
+                            let key = sink.props.get("node.name").cloned().unwrap_or_default();
+                            managed = sink
+                                .props
+                                .get("alixer.strip")
+                                .or_else(|| sink.props.get("lixer.strip"))
+                                .and_then(|s| s.parse().ok())
+                                .or(managed);
+                            let sc = ports
+                                .iter()
+                                .position(|p| Some(p.0) == link.link_output_port)
+                                .unwrap_or(0);
+                            let target_ports = cached_target_ports
+                                .entry(target)
+                                .or_insert_with(|| self.ports(target, false));
+                            let tc = target_ports
+                                .iter()
+                                .position(|p| Some(p.0) == link.link_input_port)
+                                .unwrap_or(0);
+                            targets.push((key, sc, tc));
+                        }
                     }
                 }
                 targets.sort();
@@ -444,14 +638,16 @@ impl Graph {
                 // link exists. Use the same channel matching as normal routing.
                 if targets.is_empty() && !self.playback_ready.contains_key(&id) {
                     if let Some(target) = self.playback_targets.get(&id) {
-                        if let Some((&target_id, _)) = self.objects.iter().find(|(_, o)|
-                            o.kind == "Node" && o.props.get("node.name") == Some(target)) {
+                        if let Some(target_id) = self.node_by_name(target) {
                             let target_ports = self.ports(target_id, false);
                             for (sc, (_, _, source)) in ports.iter().enumerate() {
                                 for (tc, (_, _, dest)) in target_ports.iter().enumerate() {
                                     if source == dest
-                                        || (ports.len() == 1 && matches!(dest.as_str(), "FL" | "FR" | "MONO"))
-                                        || (target_ports.len() == 1 && matches!(source.as_str(), "FL" | "FR")) {
+                                        || (ports.len() == 1
+                                            && matches!(dest.as_str(), "FL" | "FR" | "MONO"))
+                                        || (target_ports.len() == 1
+                                            && matches!(source.as_str(), "FL" | "FR"))
+                                    {
                                         targets.push((target.clone(), sc, tc));
                                     }
                                 }
@@ -493,8 +689,11 @@ impl Graph {
                             .or_else(|| node.props.get("node.description"))
                             .cloned()
                             .unwrap_or(name),
-                        role: if system_sounds::is_event(&node.props) { "event".into() }
-                            else { node.props.get("media.role").cloned().unwrap_or_default() },
+                        role: if system_sounds::is_event(&node.props) {
+                            "event".into()
+                        } else {
+                            node.props.get("media.role").cloned().unwrap_or_default()
+                        },
                         channels: ports.iter().map(|p| p.2.clone()).collect(),
                     },
                     volume: node.volume
@@ -520,10 +719,15 @@ struct Preview {
 }
 
 fn disconnect_filter(graph: &Graph, links: &mut BTreeMap<(u32, u32), pw::link::Link>, name: &str) {
-    let ports: BTreeSet<_> = graph.objects.iter()
-        .filter(|(_, node)| node.kind == "Node" && node.props.get("node.name").is_some_and(|n| n == name))
-        .flat_map(|(&id, _)| graph.ports(id, true).into_iter().chain(graph.ports(id, false)))
-        .map(|port| port.0).collect();
+    let Some(id) = graph.node_by_name(name) else {
+        return;
+    };
+    let ports: BTreeSet<_> = graph
+        .ports(id, true)
+        .into_iter()
+        .chain(graph.ports(id, false))
+        .map(|port| port.0)
+        .collect();
     links.retain(|(source, target), _| !ports.contains(source) && !ports.contains(target));
 }
 
@@ -538,24 +742,42 @@ fn sync_previews(
     links: &mut BTreeMap<(u32, u32), pw::link::Link>,
     linked: &mut BTreeSet<(u32, u32)>,
 ) -> Result<()> {
-    let wanted: BTreeSet<_> = apply.scene.strips.iter().filter(|s| {
-        metering.enabled() && s.kind == StripKind::Input && !apply.suspended.contains(&s.id)
-            && !apply.scene.routes.iter().any(|r| r.source == s.id)
-            && s.input_key.as_ref().is_some_and(|key| graph.objects.values().any(|node|
-                node.kind == "Node" && node.props.get("node.name") == Some(key)))
-    }).map(|s| s.id).collect();
+    let wanted: BTreeSet<_> = apply
+        .scene
+        .strips
+        .iter()
+        .filter(|s| {
+            metering.enabled()
+                && s.kind == StripKind::Input
+                && !apply.suspended.contains(&s.id)
+                && !apply.scene.routes.iter().any(|r| r.source == s.id)
+                && s.input_key
+                    .as_ref()
+                    .is_some_and(|key| graph.node_by_name(key).is_some())
+        })
+        .map(|s| s.id)
+        .collect();
     previews.retain(|id, preview| {
-        if wanted.contains(id) { return true; }
+        if wanted.contains(id) {
+            return true;
+        }
         disconnect_filter(graph, links, &preview.render.name);
         false
     });
     for strip in apply.scene.strips.iter().filter(|s| wanted.contains(&s.id)) {
         let signature = serde_json::to_string(&(
-            &strip.channels, &strip.input_key,
-            strip.inserts.iter().map(|i| (i.id, &i.uri, i.bypass)).collect::<Vec<_>>(),
+            &strip.channels,
+            &strip.input_key,
+            strip
+                .inserts
+                .iter()
+                .map(|i| (i.id, &i.uri, i.bypass))
+                .collect::<Vec<_>>(),
         ))?;
         let rate = previews.get(&strip.id).map_or(48000, |p| p.render.rate());
-        let rebuild = previews.get(&strip.id).is_none_or(|p| p.signature != signature || p.rate != rate);
+        let rebuild = previews
+            .get(&strip.id)
+            .is_none_or(|p| p.signature != signature || p.rate != rate);
         if rebuild {
             if let Some(old) = previews.remove(&strip.id) {
                 disconnect_filter(graph, links, &old.render.name);
@@ -564,20 +786,40 @@ fn sync_previews(
             scene.strips = vec![strip.clone()];
             scene.routes.clear();
             let render = render::Render::new_preview(core, &scene, rate, metering.clone())?;
-            previews.insert(strip.id, Preview { render, signature, rate });
+            previews.insert(
+                strip.id,
+                Preview {
+                    render,
+                    signature,
+                    rate,
+                },
+            );
         }
         let preview = &previews[&strip.id];
         preview.render.update_controls(&apply.scene);
         let source = strip.input_key.as_ref().expect("preview input has a source");
-        let Some((&id, _)) = graph.objects.iter().find(|(_, node)|
-            node.kind == "Node" && node.props.get("node.name") == Some(source)) else { continue };
+        let Some(id) = graph.node_by_name(source) else {
+            continue;
+        };
+        let Some(preview_id) = graph.node_by_name(&preview.render.name) else {
+            continue;
+        };
         let ports = graph.ports(id, true);
+        let target_ports = graph.ports(preview_id, false);
         for (ch, expected) in strip.channels.iter().enumerate() {
-            let matches: Vec<_> = ports.iter().filter(|(_, _, channel)| channel == expected).collect();
-            let port = ports.get(ch).filter(|(_, _, channel)| channel == expected)
+            let matches: Vec<_> = ports
+                .iter()
+                .filter(|(_, _, channel)| channel == expected)
+                .collect();
+            let port = ports
+                .get(ch)
+                .filter(|(_, _, channel)| channel == expected)
                 .or_else(|| if matches.len() == 1 { Some(matches[0]) } else { None });
-            if let (Some((_, port, _)), Some(input)) = (port, preview.render.input_name(strip.id, ch)) {
-                wire(core, graph, linked, links, source, port, &preview.render.name, &input);
+            if let (Some((sp, _, _)), Some(input)) = (port, preview.render.input_name(strip.id, ch))
+            {
+                if let Some((tp, _, _)) = target_ports.iter().find(|p| p.1 == input) {
+                    wire_ports(core, linked, links, *sp, *tp);
+                }
             }
         }
     }
@@ -585,7 +827,8 @@ fn sync_previews(
 }
 
 fn run(
-    rx: Rc<mpsc::Receiver<Apply>>,
+    wake: &UnixStream,
+    rx: Rc<mpsc::Receiver<Command>>,
     tx: mpsc::Sender<Update>,
     stop: Arc<AtomicBool>,
     metering: Arc<Metering>,
@@ -639,28 +882,32 @@ fn run(
         .global(move |obj| {
             let Some(props) = obj.props else { return };
             let kind = match obj.type_ {
-                ObjectType::Node => "Node",
-                ObjectType::Port => "Port",
-                ObjectType::Link => "Link",
-                ObjectType::Metadata => "Metadata",
+                ObjectType::Node => ObjectKind::Node,
+                ObjectType::Port => ObjectKind::Port,
+                ObjectType::Link => ObjectKind::Link,
+                ObjectType::Metadata => ObjectKind::Metadata,
                 _ => return,
             };
             let props: BTreeMap<String, String> =
                 props.iter().map(|(k, v)| (k.into(), v.into())).collect();
-            g.borrow_mut().dirty = true;
-            g.borrow_mut().objects.insert(
-                obj.id,
-                Raw {
-                    kind: kind.into(),
-                    props: props.clone(),
-                    running: false,
-                    idle_after: None,
-                    volume: 1.0,
-                    mute: false,
-                    channel_volumes: vec![],
-                    control_revision: 0,
-                },
-            );
+            {
+                let mut graph = g.borrow_mut();
+                graph.dirty = true;
+                graph.insert_object(
+                    obj.id,
+                    Raw {
+                        kind,
+                        props: props.clone(),
+                        running: false,
+                        idle_after: None,
+                        volume: 1.0,
+                        mute: false,
+                        channel_volumes: vec![],
+                        control_revision: 0,
+                        ..Default::default()
+                    },
+                );
+            }
             if obj.type_ == ObjectType::Node {
                 if let Some(name) = props.get("node.name") {
                     pending.borrow_mut().remove(name);
@@ -676,6 +923,8 @@ fn run(
                     .info(move |info| {
                         let mut graph = ginfo.borrow_mut();
                         graph.dirty = true;
+                        let mut updated_name = None;
+                        let mut updated_serial = None;
                         if let Some(raw) = graph.objects.get_mut(&id) {
                             if info.change_mask().contains(pw::node::NodeChangeMask::STATE) {
                                 let running = matches!(info.state(), pw::node::NodeState::Running);
@@ -690,8 +939,33 @@ fn run(
                             }
                             if let Some(properties) = info.props() {
                                 for (k, v) in properties.iter() {
+                                    if k == "node.name" {
+                                        updated_name = Some((raw.props.get("node.name").cloned(), v.to_owned()));
+                                    } else if k == "object.serial" {
+                                        updated_serial = Some((raw.props.get("object.serial").cloned(), v.to_owned()));
+                                    }
                                     raw.props.insert(k.into(), v.into());
                                 }
+                            }
+                        }
+                        if let Some((old, new)) = updated_name {
+                            if old.as_deref() != Some(new.as_str()) {
+                                if let Some(old) = old {
+                                    if graph.nodes_by_name.get(&old) == Some(&id) {
+                                        graph.nodes_by_name.remove(&old);
+                                    }
+                                }
+                                graph.nodes_by_name.insert(new, id);
+                            }
+                        }
+                        if let Some((old, new)) = updated_serial {
+                            if old.as_deref() != Some(new.as_str()) {
+                                if let Some(old) = old {
+                                    if graph.nodes_by_serial.get(&old) == Some(&id) {
+                                        graph.nodes_by_serial.remove(&old);
+                                    }
+                                }
+                                graph.nodes_by_serial.insert(new, id);
                             }
                         }
                     })
@@ -728,7 +1002,17 @@ fn run(
                         }
                     })
                     .register();
-                node.subscribe_params(&[pw::spa::param::ParamType::Props]);
+                let is_internal = props
+                    .get("node.name")
+                    .is_some_and(|n| n.starts_with("alixer.") || n.starts_with("lixer."));
+                let wants_props = !is_internal
+                    && matches!(
+                        props.get("media.class").map(String::as_str),
+                        Some("Audio/Sink" | "Stream/Output/Audio")
+                    );
+                if wants_props {
+                    node.subscribe_params(&[pw::spa::param::ParamType::Props]);
+                }
                 keep.borrow_mut().insert(obj.id, (node, Box::new(listener)));
             } else if obj.type_ == ObjectType::Metadata
                 && props.get("metadata.name").map(String::as_str) == Some("default")
@@ -778,25 +1062,34 @@ fn run(
             let md = metadata.clone();
             let md_listener = metadata_listener.clone();
             move |id| {
-                g.borrow_mut().dirty = true;
-                let removed = g.borrow_mut().objects.remove(&id);
-                g.borrow_mut().playback_targets.remove(&id);
-                g.borrow_mut().playback_ready.remove(&id);
-                g.borrow_mut().system_targets.remove(&id);
-                g.borrow_mut().system_ready.remove(&id);
-                g.borrow_mut().targets.remove(&id);
-                if removed.is_some_and(|raw| raw.kind == "Metadata" && raw.props.get("metadata.name").map(String::as_str) == Some("default")) {
+                let removed = {
+                    let mut graph = g.borrow_mut();
+                    graph.dirty = true;
+                    let removed = graph.remove_object(id);
+                    graph.playback_targets.remove(&id);
+                    graph.playback_ready.remove(&id);
+                    graph.system_targets.remove(&id);
+                    graph.system_ready.remove(&id);
+                    graph.targets.remove(&id);
+                    removed
+                };
+                if removed.is_some_and(|raw| {
+                    raw.kind == ObjectKind::Metadata
+                        && raw.props.get("metadata.name").map(String::as_str) == Some("default")
+                }) {
                     // WirePlumber owns this object. A replacement needs a new
                     // proxy/listener, and none of the removed object's values
                     // may describe the new session's routing.
                     md_listener.borrow_mut().take();
                     md.borrow_mut().take();
-                    g.borrow_mut().targets.clear();
-                    g.borrow_mut().saved_targets = None;
-                    g.borrow_mut().playback_targets.clear();
-                    g.borrow_mut().playback_ready.clear();
-                    g.borrow_mut().system_targets.clear();
-                    g.borrow_mut().system_ready.clear();
+                    let mut graph = g.borrow_mut();
+                    graph.metadata_replaced = true;
+                    graph.targets.clear();
+                    graph.saved_targets = None;
+                    graph.playback_targets.clear();
+                    graph.playback_ready.clear();
+                    graph.system_targets.clear();
+                    graph.system_ready.clear();
                 }
                 keep.borrow_mut().remove(&id);
             }
@@ -805,6 +1098,9 @@ fn run(
     core.sync(0)?;
     struct Controller {
         desired: Option<Apply>,
+        cached_topology: String,
+        cached_saved_targets: String,
+        controls_dirty: bool,
         render: Option<render::Render>,
         previews: BTreeMap<Id, Preview>,
         sounds: system_sounds::Sounds,
@@ -817,6 +1113,9 @@ fn run(
     }
     let controller = Rc::new(RefCell::new(Controller {
         desired: None,
+        cached_topology: String::new(),
+        cached_saved_targets: String::new(),
+        controls_dirty: false,
         render: None,
         previews: BTreeMap::new(),
         sounds: system_sounds::Sounds::default(),
@@ -832,20 +1131,22 @@ fn run(
     let loop_quit = mainloop.clone();
     let updates = tx.clone();
     struct Activity {
-        observation: Observation,
+        observation: Arc<Observation>,
+        recovering_streams: BTreeMap<String, Id>,
         topology_pending: bool,
         had_consumers: bool,
         latency_overflow: bool,
         last_meter_request: Option<Instant>,
     }
     let activity = RefCell::new(Activity {
-        observation: Observation::default(),
+        observation: Arc::default(),
+        recovering_streams: BTreeMap::new(),
         topology_pending: true,
         had_consumers: false,
         latency_overflow: false,
         last_meter_request: None,
     });
-    let timer=mainloop.loop_().add_timer(move|_|{
+    let tick = Rc::new(move |periodic: bool| {
         if stop.load(Ordering::Acquire){loop_quit.quit();return;}
         if !ready.get(){return;}
         // WirePlumber replaces default metadata when it restarts. Keep the
@@ -860,47 +1161,101 @@ fn run(
             return;
         }
         let mut activity = activity.borrow_mut();
-        let Activity { observation: previous_observation, topology_pending, had_consumers, latency_overflow: previous_overflow, last_meter_request } = &mut *activity;
+        let Activity { observation: previous_observation, recovering_streams, topology_pending, had_consumers, latency_overflow: previous_overflow, last_meter_request } = &mut *activity;
+        let mut state=controller.borrow_mut();
+        let Controller{desired,cached_topology,cached_saved_targets,controls_dirty,render,previews,sounds,signature,links,ingresses,render_error,states,rate}=&mut *state;
+        if let Some(current)=render.as_mut(){current.reclaim();let observed=current.rate();if observed>0&&observed!=*rate{*rate=observed;signature.clear();*topology_pending=true;}}
+        while let Ok(command) = rx.try_recv() {
+            let device = match command {
+                Command::Apply(apply) => {
+                    *topology_pending = true;
+                    *controls_dirty = true;
+                    *cached_topology = topology_signature(&apply);
+                    let targets: Vec<_> = apply
+                        .scene
+                        .strips
+                        .iter()
+                        .filter(|s| s.kind == StripKind::Stream)
+                        .filter_map(|s| {
+                            s.identity.as_ref().map(|i| {
+                                serde_json::json!({
+                                    "application": i.application, "name": i.name, "target": format!("alixer.input.{}", s.id)
+                                })
+                            })
+                        })
+                        .collect();
+                    *cached_saved_targets =
+                        serde_json::to_string(&targets).expect("saved stream targets are serializable");
+                    *desired = Some(apply);
+                    None
+                }
+                Command::Controls(controls) => {
+                    let device = match &controls {
+                        Controls::Routes(routes) => {
+                            if let Some(current) = render.as_ref() {
+                                for route in routes { current.update_route(route); }
+                            }
+                            None
+                        }
+                        Controls::Strip { strip, device } => {
+                            if let Some(current) = render.as_ref() { current.update_strip(strip); }
+                            if let Some(preview) = previews.get(&strip.id) { preview.render.update_strip(strip); }
+                            if strip.kind == StripKind::SystemSounds { sounds.update_controls(strip); }
+                            device.clone()
+                        }
+                    };
+                    if let Some(apply) = desired.as_mut() { controls.apply_to(&mut apply.scene); }
+                    device
+                }
+            };
+            if let Some(control) = device {
+                let g=graph.borrow();
+                if let Some(id) = g.node_by_name(&control.key) {
+                    if let (Some(raw), Some((node, _))) = (g.objects.get(&id), proxies.borrow().get(&id)) {
+                        if let Err(e) = set_output_control(node, raw, g.ports(id, false).len(), &control) {
+                            *render_error = format!("Output control: {e:#}");
+                        }
+                    }
+                }
+            }
+        }
+        if !periodic { return; }
         let graph_changed = {
             let mut graph = graph.borrow_mut();
             graph.expire_activity(Instant::now());
             std::mem::take(&mut graph.dirty)
         };
-        let mut command_changed = false;
-        let mut state=controller.borrow_mut();
-        let Controller{desired,render,previews,sounds,signature,links,ingresses,render_error,states,rate}=&mut *state;
-        if let Some(current)=render.as_mut(){current.reclaim();let observed=current.rate();if observed>0&&observed!=*rate{*rate=observed;signature.clear();*topology_pending=true;}}
-        while let Ok(mut command)=rx.try_recv(){
-            command_changed = true;
-            for control in command.output_controls.drain(..){
-                let g=graph.borrow();
-                if let Some((&id,raw))=g.objects.iter().find(|(_,o)|o.kind=="Node"&&o.props.get("node.name")==Some(&control.key)){
-                    if let Some((node,_))=proxies.borrow().get(&id){if let Err(e)=set_output_control(node,raw,g.ports(id,false).len(),&control){*render_error=format!("Output control: {e:#}");}}
-                }
-            }
-            *desired=Some(command);
-        }
         metering.refresh_polling(last_meter_request, Instant::now());
         let metering_enabled = metering.enabled();
         let has_consumers = metering_enabled;
         let preview_rate_changed = sounds.rate_changed() || previews.values().any(|p| p.render.rate() != p.rate);
         let latency_overflow = render.as_ref().is_some_and(|r| r.latency_overflow());
-        let needs_work = preview_rate_changed || latency_overflow != *previous_overflow || has_consumers != *had_consumers || graph_changed || command_changed || *topology_pending || !render_error.is_empty();
+        let needs_work = preview_rate_changed || latency_overflow != *previous_overflow || has_consumers != *had_consumers || graph_changed || *topology_pending || !render_error.is_empty();
         if !needs_work && !metering_enabled { return; }
         *had_consumers = has_consumers;
         *previous_overflow = latency_overflow;
-        if needs_work { if let Some(apply)=desired.as_ref() {
+        if needs_work {
+            if std::mem::take(&mut graph.borrow_mut().metadata_replaced) {
+                recovering_streams.extend(previous_observation.streams.iter().filter_map(|stream|
+                    Some((runtime_key(&stream.runtime), stream.managed?))));
+            }
+            let mut observation = graph.borrow().observation();
+            // A replacement policy manager announces its metadata before
+            // restoring links. Carry managed ownership across that interval.
+            recovering_streams.retain(|key, id| {
+                let Some(stream) = observation.streams.iter_mut().find(|s| runtime_key(&s.runtime) == *key) else { return false };
+                if !stream.targets.is_empty() { return false; }
+                stream.managed = Some(*id);
+                true
+            });
+            *previous_observation = Arc::new(observation);
+            if let Some(apply)=desired.as_ref() {
             if let Some(metadata) = metadata.borrow().as_ref() {
-                let targets: Vec<_> = apply.scene.strips.iter().filter(|s| s.kind == StripKind::Stream)
-                    .filter_map(|s| s.identity.as_ref().map(|i| serde_json::json!({
-                        "application": i.application, "name": i.name, "target": format!("alixer.input.{}", s.id)
-                    }))).collect();
-                let targets = serde_json::to_string(&targets).expect("saved stream targets are serializable");
-                if graph.borrow().saved_targets.as_ref() != Some(&targets) {
-                    metadata.set_property(0, "alixer.saved-targets", Some("Spa:String:JSON"), Some(&targets));
+                if graph.borrow().saved_targets.as_deref() != Some(cached_saved_targets.as_str()) {
+                    metadata.set_property(0, "alixer.saved-targets", Some("Spa:String:JSON"), Some(cached_saved_targets));
                 }
             }
-            let live_strips: BTreeSet<_> = graph.borrow().observation().streams.iter()
+            let live_strips: BTreeSet<_> = previous_observation.streams.iter()
                 .filter_map(|stream| apply.bindings.get(&runtime_key(&stream.runtime)).copied())
                 .collect();
             let needed_ingresses: BTreeSet<_> = apply.scene.strips.iter()
@@ -915,21 +1270,26 @@ fn run(
                 let ports: BTreeSet<_> = graph.borrow().ports(id, true).into_iter()
                     .chain(graph.borrow().ports(id, false)).map(|p| p.0).collect();
                 links.retain(|(source, target), _| !ports.contains(source) && !ports.contains(target));
-                ingresses.remove(&name);
-                if let Err(e) = registry.destroy_global(id).into_result() {
-                    *render_error = format!("Removing unused playback sink: {e}");
+                // Dropping our own non-lingering proxy already destroys the sink.
+                // Only call destroy_global for orphaned/legacy sinks we don't own.
+                if ingresses.remove(&name).is_none() {
+                    if let Err(e) = registry.destroy_global(id).into_result() {
+                        *render_error = format!("Removing unused playback sink: {e}");
+                    }
                 }
             }
-            ingresses.retain(|name, _| pending_ingresses.borrow().contains(name)
-                || graph.borrow().objects.values().any(|node| node.kind == "Node"
-                    && node.props.get("node.name") == Some(name)));
+            {
+                let g = graph.borrow();
+                let pending = pending_ingresses.borrow();
+                ingresses.retain(|name, _| pending.contains(name) || g.node_by_name(name).is_some());
+            }
             // Presence changes the processing plan even when saved intent is unchanged.
             // Retain plugin instances across these handovers; absent streams are not run.
-            let key=format!("{}:{live_strips:?}", topology_signature(apply));
+            let key=format!("{cached_topology}:{live_strips:?}");
             if *signature!=key {
                 let rebuild=if let Some(current)=render.as_mut(){
                     match current.reconfigure(&apply.scene,&apply.suspended,&live_strips,*rate){
-                        Ok(render::Reconfigure::Applied)=>{*signature=key.clone();render_error.clear();false}
+                        Ok(render::Reconfigure::Applied)=>{*signature=key.clone();*controls_dirty=false;render_error.clear();false}
                         Ok(render::Reconfigure::Busy)=>false,
                         Ok(render::Reconfigure::Rebuild)=>true,
                         Err(e)=>{*render_error=format!("{e:#}");false}
@@ -944,19 +1304,21 @@ fn run(
                     states.extend(captured);
                 }
                 match render::Render::new(&core,&scene,&apply.suspended,&live_strips,*rate,metering.clone()) {
-                    Ok(new)=>{*render=Some(new);render_error.clear();*signature=key.clone();}
+                    Ok(new)=>{*render=Some(new);*controls_dirty=false;render_error.clear();*signature=key.clone();}
                     Err(e)=>{*render_error=format!("{e:#}");}
                 }
                 }
             }
             *topology_pending = *signature != key;
             if let Some(render)=render.as_mut() {
-                render.update_controls(&apply.scene);
+                if std::mem::take(controls_dirty) {
+                    render.update_controls(&apply.scene);
+                }
                 let g=graph.borrow();
-                links.retain(|(source,target),_|g.objects.values().any(|o|o.kind=="Link"&&o.props.get("link.output.port").and_then(|v|v.parse::<u32>().ok())==Some(*source)&&o.props.get("link.input.port").and_then(|v|v.parse::<u32>().ok())==Some(*target)));
+                links.retain(|&(source, target), _| g.has_port_link(source, target));
                 let mut linked = BTreeSet::new();
                 if apply.scene.strips.iter().any(|s|s.kind==StripKind::VirtualMic) {
-                    let exists=g.objects.values().any(|o|o.kind=="Node"&&o.props.get("node.name").map(String::as_str)==Some(MICROPHONE_KEY));
+                    let exists = g.node_by_name(MICROPHONE_KEY).is_some();
                     if !exists&&pending_ingresses.borrow_mut().insert(MICROPHONE_KEY.into()) {
                         let props=properties!{"factory.name"=>"support.null-audio-sink","node.name"=>MICROPHONE_KEY,"node.description"=>"Alixer Microphone","media.class"=>"Audio/Source/Virtual","audio.channels"=>"2","audio.position"=>"[ FL FR ]","monitor.passthrough"=>"true","node.virtual"=>"true","object.linger"=>"true","priority.session"=>"-1000","monitor.channel-volumes"=>"false"};
                         // Retain a silent endpoint on ordinary shutdown.
@@ -964,18 +1326,29 @@ fn run(
                         match core.create_object::<pw::node::Node>("adapter",&props){Ok(node)=>{ingresses.insert(MICROPHONE_KEY.into(),node);},Err(e)=>{*render_error=e.to_string();pending_ingresses.borrow_mut().remove(MICROPHONE_KEY);}}
                     }
                 }
-                for strip in apply.scene.strips.iter().filter(|s|s.kind==StripKind::Input) {
+                let render_node = g.node_by_name(&render.name);
+                let render_in_ports: BTreeMap<String, u32> = render_node
+                    .map(|id| g.ports(id, false).into_iter().map(|(pid, name, _)| (name, pid)).collect())
+                    .unwrap_or_default();
+                let render_out_ports: BTreeMap<String, u32> = render_node
+                    .map(|id| g.ports(id, true).into_iter().map(|(pid, name, _)| (name, pid)).collect())
+                    .unwrap_or_default();
+                let mut active_sources = BTreeSet::new();
+                for strip in apply.scene.strips.iter().filter(|s|s.kind==StripKind::Input && !apply.suspended.contains(&s.id)) {
                     // UI-only previews have separate filters; only an explicit
                     // audio route may attach a capture clock to playback.
                     if !apply.scene.routes.iter().any(|r| r.source == strip.id) { continue; }
                     let Some(source)=strip.input_key.as_ref() else{continue};
-                    if let Some((&id,_))=g.objects.iter().find(|(_,o)|o.kind=="Node"&&o.props.get("node.name")==Some(source)) {
+                    if let Some(id) = g.node_by_name(source) {
+                        active_sources.insert(strip.id);
                         let ports=g.ports(id,true);
                         for (ch,expected) in strip.channels.iter().enumerate() {
                             let matches:Vec<_>=ports.iter().filter(|(_,_,channel)|channel==expected).collect();
                             let port=ports.get(ch).filter(|(_,_,channel)|channel==expected).or_else(||if matches.len()==1{Some(matches[0])}else{None});
-                            if let (Some((_,port,_)),Some(input))=(port,render.input_name(strip.id,ch)) {
-                                wire(&core,&g,&mut linked,links,source,port,&render.name,&input);
+                            if let (Some((sp, _, _)), Some(input)) = (port, render.input_name(strip.id, ch)) {
+                                if let Some(&tp) = render_in_ports.get(input) {
+                                    wire_ports(&core, &mut linked, links, *sp, tp);
+                                }
                             }
                         }
                     }
@@ -983,16 +1356,16 @@ fn run(
                 let mut admissions = Vec::new();
                 for strip in apply.scene.strips.iter().filter(|s|s.kind==StripKind::Stream&&live_strips.contains(&s.id)&&!apply.suspended.contains(&s.id)) {
                     let name=format!("alixer.input.{}",strip.id);
-                    let ingress=g.objects.iter().find(|(_,o)|o.kind=="Node"&&o.props.get("node.name")==Some(&name)).map(|(id,_)|*id);
+                    let ingress = g.node_by_name(&name);
                     if ingress.is_none()&&pending_ingresses.borrow_mut().insert(name.clone()) {
                         let props=properties!{"factory.name"=>"support.null-audio-sink","node.name"=>name.clone(),"node.description"=>format!("Alixer · {}",strip.name),"media.class"=>"Audio/Sink","node.driver"=>"false","audio.channels"=>strip.channels.len().to_string(),"audio.position"=>format!("[ {} ]",strip.channels.join(" ")),"object.linger"=>"false","node.virtual"=>"true","priority.session"=>"-1000","alixer.strip"=>strip.id.to_string(),"monitor.channel-volumes"=>"false"};
                         match core.create_object::<pw::node::Node>("adapter",&props){Ok(node)=>{ingresses.insert(name.clone(),node);},Err(e)=>{*render_error=e.to_string();pending_ingresses.borrow_mut().remove(&name);}}
                     }
                     let Some(ingress)=ingress else{continue};
                     if let Some(m)=metadata.borrow().as_ref() {
-                        for stream in &g.observation().streams {
+                        for stream in &previous_observation.streams {
                             if apply.bindings.get(&runtime_key(&stream.runtime))==Some(&strip.id) {
-                                if let Some((&id,_))=g.objects.iter().find(|(_,o)|o.props.get("object.serial")==Some(&stream.runtime.serial)){
+                                if let Some(id) = g.node_by_serial(&stream.runtime.serial) {
                                     // A legacy ingress can carry the same strip ID.
                                     // Check the actual node link before considering
                                     // this stream connected to the current engine.
@@ -1010,48 +1383,61 @@ fn run(
                     // Keep paused applications attached, but only connect the
                     // monitor while an application is actually producing audio.
                     if !g.has_running_source(ingress) && !admissions.iter().any(|(_, sink, _, _)| *sink == ingress) { continue; }
+                    active_sources.insert(strip.id);
                     let monitors=g.ports(ingress,true);
-                    for (ch,(_,port,_)) in monitors.iter().enumerate() {
-                        if let Some(input)=render.input_name(strip.id,ch){
-                            wire(&core,&g,&mut linked,links,&name,port,&render.name,&input);
+                    for (ch, (sp, _, _)) in monitors.iter().enumerate() {
+                        if let Some(input) = render.input_name(strip.id, ch) {
+                            if let Some(&tp) = render_in_ports.get(input) {
+                                wire_ports(&core, &mut linked, links, *sp, tp);
+                            }
                         }
                     }
                 }
+                // Only link outputs reachable from currently wired sources so
+                // unused hardware sinks stay suspended and out of the clock domain.
+                let wired_outputs = active_outputs(&apply.scene, &active_sources);
+                let mut cached_output_ports: BTreeMap<&str, Vec<(u32, String, String)>> = BTreeMap::new();
                 for (output,ch,port) in &render.outputs {
-                    if let Some((&id,_))=g.objects.iter().find(|(_,o)|o.props.get("node.name")==Some(output)){
-                        let expected=apply.scene.strips.iter().find(|s|s.output_key.as_ref()==Some(output)).and_then(|s|s.channels.get(*ch));
-                        let ports=g.ports(id,false);
-                        let target=if let Some(expected)=expected{
-                            ports.get(*ch).filter(|(_,_,channel)|channel==expected).or_else(||{
-                                let mut matches=ports.iter().filter(|(_,_,channel)|channel==expected);
-                                let first=matches.next();if matches.next().is_none(){first}else{None}
-                            })
-                        }else{ports.get(*ch)};
-                        if let Some((_,target,_))=target{wire(&core,&g,&mut linked,links,&render.name,port,output,target);}
+                    if !wired_outputs.contains(output.as_str()) { continue; }
+                    let Some(&sp) = render_out_ports.get(port) else { continue };
+                    let Some(id) = g.node_by_name(output) else { continue };
+                    let expected=apply.scene.strips.iter().find(|s|s.output_key.as_ref()==Some(output)).and_then(|s|s.channels.get(*ch));
+                    let ports = cached_output_ports
+                        .entry(output.as_str())
+                        .or_insert_with(|| g.ports(id, false));
+                    let target=if let Some(expected)=expected{
+                        ports.get(*ch).filter(|(_,_,channel)|channel==expected).or_else(||{
+                            let mut matches=ports.iter().filter(|(_,_,channel)|channel==expected);
+                            let first=matches.next();if matches.next().is_none(){first}else{None}
+                        })
+                    }else{ports.get(*ch)};
+                    if let Some((tp, _, _)) = target {
+                        wire_ports(&core, &mut linked, links, sp, *tp);
                     }
                 }
                 // Release only after every monitor channel and output link is
                 // visible in the server graph, rather than merely requested.
                 if let Some(m) = metadata.borrow().as_ref() {
-                    for (id, ingress, name, strip) in admissions {
-                        let monitors = g.ports(ingress, true);
-                        let inputs = g.objects.iter().find(|(_, o)| o.kind == "Node"
-                            && o.props.get("node.name") == Some(&render.name))
-                            .map(|(&id, _)| g.ports(id, false)).unwrap_or_default();
-                        let channels = apply.scene.strip(strip).map_or(0, |s| s.channels.len());
-                        let input_ready = channels > 0 && monitors.len() == channels
-                            && monitors.iter().enumerate().all(|(ch, (source, _, _))| {
-                                render.input_name(strip, ch).is_some_and(|input|
-                                    inputs.iter().any(|(target, name, _)| name == &input
-                                        && linked.contains(&(*source, *target))
-                                        && g.has_port_link(*source, *target)))
-                            });
-                        let links_ready = linked.iter().all(|(source, target)| g.has_port_link(*source, *target));
-                        if input_ready && links_ready {
-                            if g.playback_targets.contains_key(&id) && g.playback_ready.get(&id) != Some(&name) {
-                                m.set_property(id, "alixer.playback.ready", Some("Spa:String"), Some(&name));
+                    if !admissions.is_empty() {
+                        let links_ready = linked.iter().all(|&(source, target)| g.has_port_link(source, target));
+                        for (id, ingress, name, strip) in admissions {
+                            let monitors = g.ports(ingress, true);
+                            let channels = apply.scene.strip(strip).map_or(0, |s| s.channels.len());
+                            let input_ready = channels > 0 && monitors.len() == channels
+                                && monitors.iter().enumerate().all(|(ch, (source, _, _))| {
+                                    render.input_name(strip, ch).is_some_and(|input| {
+                                        render_in_ports.get(input).is_some_and(|&target| {
+                                            linked.contains(&(*source, target))
+                                                && g.has_port_link(*source, target)
+                                        })
+                                    })
+                                });
+                            if input_ready && links_ready {
+                                if g.playback_targets.contains_key(&id) && g.playback_ready.get(&id) != Some(&name) {
+                                    m.set_property(id, "alixer.playback.ready", Some("Spa:String"), Some(&name));
+                                }
+                                m.set_property(id, "target.object", Some("Spa:Id"), Some(&name));
                             }
-                            m.set_property(id, "target.object", Some("Spa:Id"), Some(&name));
                         }
                     }
                 }
@@ -1065,27 +1451,41 @@ fn run(
             }
         }
         }
-        if needs_work { *previous_observation = graph.borrow().observation(); }
         let observation=previous_observation.clone();
         let status=if !render_error.is_empty(){format!("Audio error: {render_error}")}else if let Some(render)=render.as_ref(){if render.latency_overflow(){"Audio error: plugin compensation exceeds 16384 frames; outputs silenced".into()}else if !render.warnings.is_empty(){format!("Connected · unavailable inserts bypassed: {}",render.warnings.join("; "))}else{format!("Connected to PipeWire · {rate} Hz")}}else{"Connected to PipeWire".into()};
-        let mut peaks=render.as_ref().map(|r|r.peaks()).unwrap_or_default();
-        let mut channel_peaks=render.as_ref().map(|r|r.channel_peaks()).unwrap_or_default();
-        let mut plugin_meters=render.as_ref().map(|r|r.plugin_meters()).unwrap_or_default();
-        peaks.retain(|(id, _)| !previews.contains_key(id));
-        channel_peaks.retain(|(id, _)| !previews.contains_key(id));
-        if let Some(system) = desired.as_ref().and_then(|a| a.scene.strips.iter().find(|s| s.kind == StripKind::SystemSounds)) {
-            peaks.retain(|(id, _)| *id != system.id);
-            peaks.push((system.id, sounds.peak()));
-        }
-        for preview in previews.values() {
-            peaks.extend(preview.render.peaks());
-            channel_peaks.extend(preview.render.channel_peaks());
-            let meters = preview.render.plugin_meters();
-            plugin_meters.retain(|(id, _, _)| !meters.iter().any(|(insert, _, _)| insert == id));
-            plugin_meters.extend(meters);
+        let (mut peaks, mut channel_peaks, mut plugin_meters) = if metering_enabled {
+            (
+                render.as_ref().map(|r| r.peaks()).unwrap_or_default(),
+                render.as_ref().map(|r| r.channel_peaks()).unwrap_or_default(),
+                render.as_ref().map(|r| r.plugin_meters()).unwrap_or_default(),
+            )
+        } else {
+            (vec![], vec![], vec![])
+        };
+        if metering_enabled {
+            peaks.retain(|(id, _)| !previews.contains_key(id));
+            channel_peaks.retain(|(id, _)| !previews.contains_key(id));
+            if let Some(system) = desired.as_ref().and_then(|a| a.scene.strips.iter().find(|s| s.kind == StripKind::SystemSounds)) {
+                peaks.retain(|(id, _)| *id != system.id);
+                peaks.push((system.id, sounds.peak()));
+            }
+            for preview in previews.values() {
+                peaks.extend(preview.render.peaks());
+                channel_peaks.extend(preview.render.channel_peaks());
+                let meters = preview.render.plugin_meters();
+                plugin_meters.retain(|(id, _, _)| !meters.iter().any(|(insert, _, _)| insert == id));
+                plugin_meters.extend(meters);
+            }
         }
         if updates.send(Update{observation,status,peaks,channel_peaks,plugin_meters,states:std::mem::take(states)}).is_err(){loop_quit.quit();}
     });
+    let on_wake = tick.clone();
+    let wake_source = mainloop.loop_().add_io(wake.try_clone()?, pw::spa::support::system::IoFlags::IN, move |reader| {
+        let mut bytes = [0; 256];
+        while matches!(reader.read(&mut bytes), Ok(n) if n > 0) {}
+        on_wake(false);
+    });
+    let timer = mainloop.loop_().add_timer(move |_| tick(true));
     timer
         .update_timer(
             Some(Duration::from_millis(150)),
@@ -1094,6 +1494,7 @@ fn run(
         .into_result()?;
     mainloop.run();
     drop(timer);
+    drop(wake_source);
     let mut controller = teardown.borrow_mut();
     let path = controller.desired.as_ref().map(|a| a.state_dir.clone());
     let states = if let (Some(mut render), Some(path)) = (controller.render.take(), path) {
@@ -1103,7 +1504,7 @@ fn run(
     };
     if failed.get() {
         let _ = tx.send(Update {
-            observation: Observation::default(),
+            observation: Arc::default(),
             status: "Disconnected: audio server restarted".into(),
             peaks: vec![],
             channel_peaks: vec![],
@@ -1177,9 +1578,9 @@ mod tests {
     #[test]
     fn ingress_activity_expires_after_pausing_and_disappears_with_source() {
         let mut graph = Graph::default();
-        graph.objects.insert(2, Raw { running: true, ..Default::default() });
-        graph.objects.insert(3, Raw {
-            kind: "Link".into(),
+        graph.insert_object(2, Raw { kind: ObjectKind::Node, running: true, ..Default::default() });
+        graph.insert_object(3, Raw {
+            kind: ObjectKind::Link,
             props: BTreeMap::from([
                 ("link.input.node".into(), "1".into()),
                 ("link.output.node".into(), "2".into()),
@@ -1200,7 +1601,7 @@ mod tests {
         assert!(graph.dirty);
         graph.objects.get_mut(&2).unwrap().running = true;
         assert!(graph.has_running_source(1));
-        graph.objects.remove(&2);
+        graph.remove_object(2);
         assert!(!graph.has_running_source(1));
     }
     #[test]
@@ -1214,8 +1615,8 @@ mod tests {
             (5, "alixer.microphone", "Audio/Source/Virtual"),
             (6, "speakers", "Audio/Sink"),
         ] {
-            graph.objects.insert(id, Raw {
-                kind: "Node".into(),
+            graph.insert_object(id, Raw {
+                kind: ObjectKind::Node,
                 props: BTreeMap::from([
                     ("node.name".into(), name.into()),
                     ("media.class".into(), class.into()),
@@ -1223,8 +1624,8 @@ mod tests {
                 ..Default::default()
             });
         }
-        graph.objects.insert(10, Raw {
-            kind: "Link".into(),
+        graph.insert_object(10, Raw {
+            kind: ObjectKind::Link,
             props: BTreeMap::from([("link.input.node".into(), "3".into())]),
             ..Default::default()
         });
@@ -1232,7 +1633,7 @@ mod tests {
         assert_eq!(graph.unused_playback_ingresses(&needed), vec![
             (1, "alixer.input.saved".into()), (2, "lixer.input.orphan".into()),
         ]);
-        graph.objects.remove(&10);
+        graph.remove_object(10);
         assert!(graph.unused_playback_ingresses(&needed).iter().any(|(id, _)| *id == 3),
             "a paused sink becomes collectible only after its incoming link disappears");
     }
@@ -1240,10 +1641,10 @@ mod tests {
     fn old_and_new_internal_nodes_are_excluded_from_physical_outputs() {
         let mut graph = Graph::default();
         for (id, prefix) in [(1, "lixer"), (2, "alixer")] {
-            graph.objects.insert(
+            graph.insert_object(
                 id,
                 Raw {
-                    kind: "Node".into(),
+                    kind: ObjectKind::Node,
                     props: BTreeMap::from([
                         (
                             "node.name".into(),
@@ -1279,7 +1680,6 @@ mod tests {
             bindings: BTreeMap::new(),
             suspended: BTreeSet::new(),
             state_dir: PathBuf::new(),
-            output_controls: vec![],
         };
         let signature = topology_signature(&apply);
         apply
@@ -1344,10 +1744,10 @@ mod tests {
     fn channel_order_survives_reused_global_ids() {
         let mut graph = Graph::default();
         for (global, local, channel) in [(10, 1, "FR"), (20, 0, "FL")] {
-            graph.objects.insert(
+            graph.insert_object(
                 global,
                 Raw {
-                    kind: "Port".into(),
+                    kind: ObjectKind::Port,
                     props: BTreeMap::from([
                         ("node.id".into(), "7".into()),
                         ("port.direction".into(), "in".into()),
@@ -1371,38 +1771,66 @@ mod tests {
             vec![0.8, 0.4]
         );
     }
+    #[test]
+    fn only_outputs_reachable_from_active_sources_are_wired() {
+        let active = Strip::new("Music", StripKind::Stream, vec!["MONO".into()]);
+        let offline = Strip::new("Old", StripKind::Stream, vec!["MONO".into()]);
+        let group = Strip::new("Mix", StripKind::Group, vec!["MONO".into()]);
+        let aux = Strip::new("Reverb", StripKind::Aux, vec!["MONO".into()]);
+        let unused_bus = Strip::new("Unused", StripKind::Group, vec!["MONO".into()]);
+        let route = |source, destination| Route {
+            id: Id::new_v4(),
+            source,
+            destination,
+            source_channel: 0,
+            target_channel: 0,
+            gain: 1.0,
+            tap: Tap::Post,
+        };
+        let scene = Scene {
+            strips: vec![
+                active.clone(),
+                offline.clone(),
+                group.clone(),
+                aux.clone(),
+                unused_bus.clone(),
+            ],
+            routes: vec![
+                route(active.id, Destination::Bus(group.id)),
+                route(group.id, Destination::Output("scarlett".into())),
+                route(group.id, Destination::Bus(aux.id)),
+                route(aux.id, Destination::Output("headphones".into())),
+                route(offline.id, Destination::Output("hdmi".into())),
+                route(unused_bus.id, Destination::Output("spdif".into())),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            active_outputs(&scene, &BTreeSet::from([active.id])),
+            BTreeSet::from(["scarlett".into(), "headphones".into()])
+        );
+        assert!(active_outputs(&scene, &BTreeSet::new()).is_empty());
+    }
 }
-fn wire(
-    core: &pw::core::CoreRc,
-    g: &Graph,
-    linked: &mut BTreeSet<(u32, u32)>,
-    links: &mut BTreeMap<(u32, u32), pw::link::Link>,
-    source: &str,
-    source_port: &str,
-    target: &str,
-    target_port: &str,
-) {
-    let node = |name: &str| {
-        g.objects
-            .iter()
-            .find(|(_, o)| {
-                o.kind == "Node" && o.props.get("node.name").map(String::as_str) == Some(name)
-            })
-            .map(|(id, _)| *id)
-    };
-    let (Some(sn), Some(tn)) = (node(source), node(target)) else {
-        return;
-    };
-    let port = |node, out, name: &str| {
-        g.ports(node, out)
-            .into_iter()
-            .find(|p| p.1 == name)
-            .map(|p| p.0)
-    };
-    let (Some(sp), Some(tp)) = (port(sn, true, source_port), port(tn, false, target_port)) else {
-        return;
-    };
-    wire_ports(core, linked, links, sp, tp);
+fn active_outputs(scene: &Scene, active_sources: &BTreeSet<Id>) -> BTreeSet<String> {
+    let mut visited = active_sources.clone();
+    let mut pending: Vec<Id> = active_sources.iter().copied().collect();
+    let mut outputs = BTreeSet::new();
+    while let Some(source) = pending.pop() {
+        for route in scene.routes.iter().filter(|r| r.source == source) {
+            match &route.destination {
+                Destination::Output(key) => {
+                    outputs.insert(key.clone());
+                }
+                Destination::Bus(bus) => {
+                    if visited.insert(*bus) {
+                        pending.push(*bus);
+                    }
+                }
+            }
+        }
+    }
+    outputs
 }
 fn wire_ports(
     core: &pw::core::CoreRc,

@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn only_adjacent_updates_to_the_same_control_can_supersede_each_other() {
+    let strip = Id::new_v4();
+    let gain = |strip, value| Command::Edit(Edit::Gain { strip, value });
+    let knob = |symbol: &str| Command::Edit(Edit::SetControl {
+        strip, insert: strip, symbol: symbol.into(), value: 1.0,
+    });
+    assert!(supersedes(&gain(strip, 0.5), &gain(strip, 0.2)));
+    assert!(supersedes(&knob("gain"), &knob("gain")));
+    assert!(!supersedes(&knob("gain"), &knob("threshold")));
+    assert!(!supersedes(&gain(strip, 0.5), &gain(Id::new_v4(), 0.5)));
+    assert!(!supersedes(&gain(strip, 0.5), &Command::Edit(Edit::Mute { strip, value: true })));
+}
+
+#[test]
 fn large_plugin_catalog_uses_its_own_response_limit() {
     let ports: Vec<_> = (0..16)
         .map(|index| {

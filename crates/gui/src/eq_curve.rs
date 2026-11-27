@@ -3,8 +3,8 @@
 //! Cookbook: https://www.w3.org/TR/audio-eq-cookbook/ . LSP's digital algorithms,
 //! slope mappings and decramping differ, so this remains an approximate preview.
 use super::effect_editor::value;
+use super::plugins::PluginMeta;
 use super::*;
-use serde_json::Value;
 
 #[derive(Clone, Copy)]
 pub(super) struct Band {
@@ -16,11 +16,11 @@ pub(super) struct Band {
     sections: f64,
 }
 impl Band {
-    pub fn read(insert: &Insert, ports: &[Value]) -> Vec<Self> {
-        let solo = (0..8).any(|i| value(insert, ports, &format!("xs_{i}")) > 0.0);
+    pub fn read(insert: &Insert, plugin: &PluginMeta) -> Vec<Self> {
+        let solo = (0..8).any(|i| value(insert, plugin, &format!("xs_{i}")) > 0.0);
         (0..8)
             .filter_map(|index| {
-                let get = |prefix: &str| value(insert, ports, &format!("{prefix}_{index}"));
+                let get = |prefix: &str| value(insert, plugin, &format!("{prefix}_{index}"));
                 let kind = get("ft") as u8;
                 let is_solo = get("xs") > 0.0;
                 if kind == 0 || get("xm") > 0.0 || (solo && !is_solo) {
@@ -44,19 +44,66 @@ impl Band {
     pub fn supported(self) -> bool {
         self.kind <= 9
     }
-    pub fn response(self, frequency: f64) -> f64 {
-        let r = frequency / self.frequency;
-        let r2 = r * r;
+    fn prepare(self) -> PreparedBand {
         let a = self.gain.powf(0.5 / self.sections);
-        let damping = (r / self.q).powi(2);
-        let base = (1.0 - r2).powi(2);
+        let a2 = a * a;
+        PreparedBand {
+            index: self.index,
+            frequency: self.frequency,
+            inv_frequency: 1.0 / self.frequency,
+            kind: self.kind,
+            a,
+            a2,
+            inv_a2: 1.0 / a2,
+            q: self.q,
+            inv_q: 1.0 / self.q,
+            sections: self.sections,
+        }
+    }
+    #[cfg(test)]
+    pub fn response(self, frequency: f64) -> f64 {
+        self.prepare().response(frequency)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PreparedBand {
+    index: usize,
+    frequency: f64,
+    inv_frequency: f64,
+    kind: u8,
+    a: f64,
+    a2: f64,
+    inv_a2: f64,
+    q: f64,
+    inv_q: f64,
+    sections: f64,
+}
+impl PreparedBand {
+    fn response(self, frequency: f64) -> f64 {
+        let r = frequency * self.inv_frequency;
+        let r2 = r * r;
+        let rq = r * self.inv_q;
+        let damping = rq * rq;
+        let one_minus_r2 = 1.0 - r2;
+        let base = one_minus_r2 * one_minus_r2;
         let denominator = base + damping;
         let power = match self.kind {
-            1 | 7 => (base + damping * a * a) / (base + damping / (a * a)),
+            1 | 7 => (base + damping * self.a2) / (base + damping * self.inv_a2),
             2 => r2 * r2 / denominator,
             4 => 1.0 / denominator,
-            3 => a * a * ((1.0 - a * r2).powi(2) + a * damping) / ((a - r2).powi(2) + a * damping),
-            5 => a * a * ((a - r2).powi(2) + a * damping) / ((1.0 - a * r2).powi(2) + a * damping),
+            3 => {
+                let num = 1.0 - self.a * r2;
+                let den = self.a - r2;
+                let ad = self.a * damping;
+                self.a2 * (num * num + ad) / (den * den + ad)
+            }
+            5 => {
+                let num = self.a - r2;
+                let den = 1.0 - self.a * r2;
+                let ad = self.a * damping;
+                self.a2 * (num * num + ad) / (den * den + ad)
+            }
             6 => base / denominator,
             9 => damping / denominator,
             // Allpass has a flat magnitude. Ladder filters are deliberately
@@ -67,63 +114,129 @@ impl Band {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct CurveKey {
+    selected: usize,
+    plot_bits: [u32; 4],
+    bands: Vec<(usize, u8, u64, u64, u64, u64)>,
+}
+
+#[derive(Clone)]
+struct CurveCache {
+    key: CurveKey,
+    selected_line: Option<Vec<egui::Pos2>>,
+    combined_line: Vec<egui::Pos2>,
+    single_selected: bool,
+}
+
 pub(super) fn draw(
     ui: &egui::Ui,
     plot: egui::Rect,
     insert: &Insert,
-    ports: &[Value],
+    plugin: &PluginMeta,
     selected: usize,
 ) {
-    let bands = Band::read(insert, ports);
-    let visible: Vec<_> = bands.iter().copied().filter(|b| b.supported()).collect();
-    // Uniform log samples plus local samples around every band resolve even
-    // narrow high-Q peaks/notches, without making the whole plot extremely dense.
-    let mut frequencies: Vec<f64> = (0..=256)
-        .map(|i| 10.0 * 2400.0_f64.powf(i as f64 / 256.0))
+    let bands = Band::read(insert, plugin);
+    let visible: Vec<PreparedBand> = bands
+        .iter()
+        .copied()
+        .filter(|b| b.supported())
+        .map(Band::prepare)
         .collect();
-    for band in &visible {
-        let bandwidth = 2.0 * (1.0 / (2.0 * band.q)).asinh() / std::f64::consts::LN_2;
-        for step in -24..=24 {
-            frequencies.push(
-                (band.frequency * 2.0_f64.powf(bandwidth * step as f64 / 12.0))
-                    .clamp(10.0, 24000.0),
-            );
-        }
-    }
-    frequencies.sort_by(f64::total_cmp);
-    frequencies.dedup();
-    let point = |frequency: f64, level: f64| {
-        egui::pos2(
-            plot.left() + ((frequency / 10.0).ln() / 2400.0_f64.ln()) as f32 * plot.width(),
-            plot.center().y - (level.clamp(-36.0, 36.0) / 72.0) as f32 * plot.height(),
-        )
-    };
     let painter = ui.painter_at(plot);
     let enabled = !insert.bypass
-        && (!ports.iter().any(|p| p["symbol"] == "enabled")
-            || value(insert, ports, "enabled") != 0.0);
+        && (plugin.port("enabled").is_none() || value(insert, plugin, "enabled") != 0.0);
     if enabled {
-        if visible.len() > 1 {
-            if let Some(band) = visible.iter().find(|b| b.index == selected) {
-                painter.add(egui::Shape::line(
-                    frequencies
-                        .iter()
-                        .map(|f| point(*f, band.response(*f)))
-                        .collect(),
-                    egui::Stroke::new(1.2, Color32::from_rgba_unmultiplied(238, 191, 113, 130)),
-                ));
-            }
+        let key = CurveKey {
+            selected,
+            plot_bits: [
+                plot.min.x.to_bits(),
+                plot.min.y.to_bits(),
+                plot.max.x.to_bits(),
+                plot.max.y.to_bits(),
+            ],
+            bands: bands
+                .iter()
+                .filter(|b| b.supported())
+                .map(|b| {
+                    (
+                        b.index,
+                        b.kind,
+                        b.frequency.to_bits(),
+                        b.gain.to_bits(),
+                        b.q.to_bits(),
+                        b.sections.to_bits(),
+                    )
+                })
+                .collect(),
+        };
+        let cache_id = egui::Id::new(("eq-curve-cache", insert.id));
+        let cached = ui
+            .ctx()
+            .data(|d| d.get_temp::<CurveCache>(cache_id))
+            .filter(|c| c.key == key)
+            .unwrap_or_else(|| {
+                // Uniform log samples plus local samples around every band resolve even
+                // narrow high-Q peaks/notches, without making the whole plot extremely dense.
+                let mut frequencies: Vec<f64> = Vec::with_capacity(257 + visible.len() * 49);
+                for i in 0..=256 {
+                    frequencies.push(10.0 * 2400.0_f64.powf(i as f64 / 256.0));
+                }
+                for band in &visible {
+                    let bandwidth = 2.0 * (1.0 / (2.0 * band.q)).asinh() / std::f64::consts::LN_2;
+                    for step in -24..=24 {
+                        frequencies.push(
+                            (band.frequency * 2.0_f64.powf(bandwidth * step as f64 / 12.0))
+                                .clamp(10.0, 24000.0),
+                        );
+                    }
+                }
+                frequencies.sort_by(f64::total_cmp);
+                frequencies.dedup();
+                let inv_ln_span = 1.0 / 2400.0_f64.ln();
+                let point = |frequency: f64, level: f64| {
+                    egui::pos2(
+                        plot.left()
+                            + ((frequency * 0.1).ln() * inv_ln_span) as f32 * plot.width(),
+                        plot.center().y - (level.clamp(-36.0, 36.0) / 72.0) as f32 * plot.height(),
+                    )
+                };
+                let selected_line = if visible.len() > 1 {
+                    visible.iter().find(|b| b.index == selected).map(|band| {
+                        frequencies
+                            .iter()
+                            .map(|f| point(*f, band.response(*f)))
+                            .collect()
+                    })
+                } else {
+                    None
+                };
+                let combined_line = frequencies
+                    .iter()
+                    .map(|f| point(*f, visible.iter().map(|b| b.response(*f)).sum()))
+                    .collect();
+                let entry = CurveCache {
+                    key,
+                    selected_line,
+                    combined_line,
+                    single_selected: visible.len() == 1 && visible[0].index == selected,
+                };
+                ui.ctx().data_mut(|d| d.insert_temp(cache_id, entry.clone()));
+                entry
+            });
+        if let Some(points) = cached.selected_line {
+            painter.add(egui::Shape::line(
+                points,
+                egui::Stroke::new(1.2, Color32::from_rgba_unmultiplied(238, 191, 113, 130)),
+            ));
         }
-        let color = if visible.len() == 1 && visible[0].index == selected {
+        let color = if cached.single_selected {
             Color32::from_rgb(238, 191, 113)
         } else {
             MINT
         };
         painter.add(egui::Shape::line(
-            frequencies
-                .iter()
-                .map(|f| point(*f, visible.iter().map(|b| b.response(*f)).sum()))
-                .collect(),
+            cached.combined_line,
             egui::Stroke::new(2.0, color),
         ));
     } else {
@@ -211,9 +324,10 @@ mod tests {
             insert.controls.insert(format!("ft_{i}"), 1.0);
         }
         insert.controls.insert("xm_1".into(), 1.0);
-        assert_eq!(Band::read(&insert, &[]).len(), 2);
+        let empty = PluginMeta::default();
+        assert_eq!(Band::read(&insert, &empty).len(), 2);
         insert.controls.insert("xs_2".into(), 1.0);
-        let bands = Band::read(&insert, &[]);
+        let bands = Band::read(&insert, &empty);
         assert_eq!(bands.len(), 1);
         assert_eq!(bands[0].index, 2);
     }

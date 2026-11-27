@@ -198,47 +198,40 @@ impl App {
                 .channels
                 .get(side)
                 .and_then(|(tc, name)| source_channel(strip, *tc, side).map(|sc| (sc, *tc, name)));
-            let existing: Vec<_> = mapping
-                .map(|(sc, tc, _)| {
-                    snapshot
-                        .scene
-                        .routes
-                        .iter()
-                        .filter(|r| {
-                            r.source == strip.id
-                                && r.destination == pair.destination
-                                && r.source_channel == sc
-                                && r.target_channel == tc
-                        })
-                        .map(|r| r.id)
-                        .collect()
+            let mut checked = mapping.is_some_and(|(sc, tc, _)| {
+                snapshot.scene.routes.iter().any(|r| {
+                    r.source == strip.id
+                        && r.destination == pair.destination
+                        && r.source_channel == sc
+                        && r.target_channel == tc
                 })
-                .unwrap_or_default();
-            let mut checked = !existing.is_empty();
-            let tooltip = format!(
-                "{}\n{}{}{}",
-                pair.name,
-                mapping
-                    .map(|(_, _, name)| name.as_str())
-                    .unwrap_or("No corresponding channel"),
-                if pair.offline { " · offline" } else { "" },
-                if !can_connect {
-                    " · would create a routing loop"
-                } else {
-                    ""
-                }
-            );
+            });
             let enabled = mapping.is_some() && (can_connect || checked);
-            let key = match &pair.destination {
-                Destination::Output(key) => format!("output:{key}"),
-                Destination::Bus(id) => format!("bus:{id}"),
+            let make_tooltip = || {
+                format!(
+                    "{}\n{}{}{}",
+                    pair.name,
+                    mapping
+                        .map(|(_, _, name)| name.as_str())
+                        .unwrap_or("No corresponding channel"),
+                    if pair.offline { " · offline" } else { "" },
+                    if !can_connect {
+                        " · would create a routing loop"
+                    } else {
+                        ""
+                    }
+                )
+            };
+            let dest_salt = match &pair.destination {
+                Destination::Output(key) => (0u8, key.as_str(), Id::nil()),
+                Destination::Bus(id) => (1u8, "", *id),
             };
             let mut builder = egui::UiBuilder::new()
                 .max_rect(cells[side])
                 .layout(egui::Layout::centered_and_justified(
                     egui::Direction::TopDown,
                 ))
-                .id_salt(("route-cell", strip.id, key, pair.channels[0].0, side));
+                .id_salt(("route-cell", strip.id, dest_salt, pair.channels[0].0, side));
             if !enabled {
                 builder = builder.disabled();
             }
@@ -249,7 +242,7 @@ impl App {
                     egui::WidgetType::Checkbox,
                     ui.is_enabled() && enabled,
                     checked,
-                    &tooltip,
+                    make_tooltip(),
                 )
             });
             if response.changed() {
@@ -267,15 +260,30 @@ impl App {
                             },
                         });
                     }
-                } else {
-                    for route in existing {
+                } else if let Some((sc, tc, _)) = mapping {
+                    for route in snapshot
+                        .scene
+                        .routes
+                        .iter()
+                        .filter(|r| {
+                            r.source == strip.id
+                                && r.destination == pair.destination
+                                && r.source_channel == sc
+                                && r.target_channel == tc
+                        })
+                        .map(|r| r.id)
+                    {
                         self.edit(Edit::RemoveRoute { route });
                     }
                 }
             }
             response
-                .on_hover_text(&tooltip)
-                .on_disabled_hover_text(&tooltip);
+                .on_hover_ui(|ui| {
+                    ui.label(make_tooltip());
+                })
+                .on_disabled_hover_ui(|ui| {
+                    ui.label(make_tooltip());
+                });
         }
     }
 }

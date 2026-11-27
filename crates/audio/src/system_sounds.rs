@@ -27,6 +27,14 @@ pub(super) struct Sounds {
 }
 
 impl Sounds {
+    pub(super) fn update_controls(&mut self, group: &Strip) {
+        for event in self.events.values_mut() {
+            event.scene.strips[0].gain = group.gain;
+            event.scene.strips[0].mute = group.mute;
+            event.render.update_strip(&event.scene.strips[0]);
+        }
+    }
+
     pub(super) fn sync(
         &mut self,
         core: &pw::core::CoreRc,
@@ -45,12 +53,14 @@ impl Sounds {
             .objects
             .iter()
             .filter_map(|(&id, raw)| {
-                (group.is_some() && raw.kind == "Node" && is_event(&raw.props)).then(|| {
-                    (
-                        id,
-                        raw.props.get("object.serial").cloned().unwrap_or_default(),
-                    )
-                })
+                (group.is_some() && raw.kind == ObjectKind::Node && is_event(&raw.props)).then(
+                    || {
+                        (
+                            id,
+                            raw.props.get("object.serial").cloned().unwrap_or_default(),
+                        )
+                    },
+                )
             })
             .collect();
         let now = Instant::now();
@@ -75,22 +85,18 @@ impl Sounds {
             if let Some(event) = self.events.get(&key).filter(|e| e.retire_after.is_some()) {
                 // Keep only the existing tail links. PipeWire can reuse the
                 // departed client's node ID for an unrelated recorder or player.
-                let ports: BTreeSet<_> = graph
-                    .objects
-                    .iter()
-                    .filter(|(_, raw)| {
-                        raw.kind == "Node"
-                            && (raw.props.get("node.name") == Some(&event.render.name)
-                                || raw.props.get("node.name") == Some(&event.ingress_name))
-                    })
-                    .flat_map(|(&id, _)| {
-                        graph
-                            .ports(id, true)
-                            .into_iter()
-                            .chain(graph.ports(id, false))
-                    })
-                    .map(|p| p.0)
-                    .collect();
+                let mut ports = BTreeSet::new();
+                for name in [&event.render.name, &event.ingress_name] {
+                    if let Some(node_id) = graph.node_by_name(name) {
+                        ports.extend(
+                            graph
+                                .ports(node_id, true)
+                                .into_iter()
+                                .chain(graph.ports(node_id, false))
+                                .map(|p| p.0),
+                        );
+                    }
+                }
                 linked.extend(
                     links
                         .keys()
@@ -102,9 +108,7 @@ impl Sounds {
             let Some(target_name) = graph.system_targets.get(id).cloned() else {
                 continue;
             };
-            let Some((&target_id, _)) = graph.objects.iter().find(|(_, raw)| {
-                raw.kind == "Node" && raw.props.get("node.name") == Some(&target_name)
-            }) else {
+            let Some(target_id) = graph.node_by_name(&target_name) else {
                 continue;
             };
             let target_ports = graph.ports(target_id, false);
@@ -200,15 +204,11 @@ impl Sounds {
             event.scene.strips[0].gain = group.gain;
             event.scene.strips[0].mute = group.mute;
             event.render.update_controls(&event.scene);
-            let Some((&filter, _)) = graph.objects.iter().find(|(_, raw)| {
-                raw.kind == "Node" && raw.props.get("node.name") == Some(&event.render.name)
-            }) else {
+            let Some(filter) = graph.node_by_name(&event.render.name) else {
                 continue;
             };
             let source_id = if pulse {
-                let Some((&ingress_id, _)) = graph.objects.iter().find(|(_, raw)| {
-                    raw.kind == "Node" && raw.props.get("node.name") == Some(&event.ingress_name)
-                }) else {
+                let Some(ingress_id) = graph.node_by_name(&event.ingress_name) else {
                     continue;
                 };
                 ingress_id
@@ -239,18 +239,13 @@ impl Sounds {
                     );
                 }
             }
-            for (output, ch, port) in &event.render.outputs {
-                if let Some((_, target, _)) = target_ports.get(*ch) {
-                    wire(
-                        core,
-                        graph,
-                        linked,
-                        links,
-                        &event.render.name,
-                        port,
-                        output,
-                        target,
-                    );
+            let filter_outputs = graph.ports(filter, true);
+            for (_, ch, port) in &event.render.outputs {
+                if let (Some((sp, _, _)), Some((tp, _, _))) = (
+                    filter_outputs.iter().find(|p| p.1 == *port),
+                    target_ports.get(*ch),
+                ) {
+                    wire_ports(core, linked, links, *sp, *tp);
                 }
             }
         }

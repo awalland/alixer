@@ -1,5 +1,5 @@
 //! Stable feature storage and bounded LV2 worker queues.
-use std::{ffi::{c_char,c_void,CStr,CString},ptr,sync::{Arc,Mutex,atomic::{AtomicBool,AtomicPtr,Ordering}},thread::JoinHandle};
+use std::{ffi::{c_char,c_void,CStr,CString},ptr,sync::{Arc,Mutex,OnceLock,atomic::{AtomicBool,AtomicPtr,Ordering}},thread::JoinHandle};
 use crossbeam_queue::ArrayQueue;
 type Ptr=*mut c_void;
 #[repr(C)] pub struct Feature{pub uri:*const c_char,pub data:Ptr}
@@ -13,7 +13,7 @@ type Ptr=*mut c_void;
     pub end:Option<unsafe extern "C" fn(Ptr)->i32>,
 }
 struct Item{size:u32,bytes:[u8;4096]}
-struct Queues{jobs:ArrayQueue<Item>,responses:ArrayQueue<Item>,stop:AtomicBool,handle:AtomicPtr<c_void>,interface:AtomicPtr<WorkerInterface>}
+struct Queues{worker:OnceLock<std::thread::Thread>,jobs:ArrayQueue<Item>,responses:ArrayQueue<Item>,stop:AtomicBool,handle:AtomicPtr<c_void>,interface:AtomicPtr<WorkerInterface>}
 pub struct Host{
     uris:Mutex<Vec<CString>>,
     pub map:Map,pub unmap:Unmap,schedule:Schedule,
@@ -46,14 +46,19 @@ fn enqueue(queue:&ArrayQueue<Item>,size:u32,data:*const c_void)->i32{
     if queue.push(item).is_ok(){0}else{1}
 }
 unsafe extern "C" fn schedule(handle:Ptr,size:u32,data:*const c_void)->i32{
-    let host=unsafe{&*handle.cast::<Host>()};enqueue(&host.queues.jobs,size,data)
+    let host=unsafe{&*handle.cast::<Host>()};
+    let result=enqueue(&host.queues.jobs,size,data);
+    if result==0 {
+        if let Some(worker)=host.queues.worker.get() { worker.unpark(); }
+    }
+    result
 }
 unsafe extern "C" fn respond(handle:Ptr,size:u32,data:*const c_void)->i32{
     let queues=unsafe{&*handle.cast::<Queues>()};enqueue(&queues.responses,size,data)
 }
 impl Host{
     pub fn new(rate:f64,max:usize)->Box<Self>{
-        let mut host=Box::new(Self{uris:Mutex::new(vec![]),map:Map{handle:ptr::null_mut(),map:map_uri},unmap:Unmap{handle:ptr::null_mut(),unmap:unmap_uri},schedule:Schedule{handle:ptr::null_mut(),schedule},options:vec![],rate:Box::new(rate),min:Box::new(1),max:Box::new(max as i32),nominal:Box::new(512),features:vec![],pointers:vec![],queues:Arc::new(Queues{jobs:ArrayQueue::new(8),responses:ArrayQueue::new(8),stop:AtomicBool::new(false),handle:AtomicPtr::new(ptr::null_mut()),interface:AtomicPtr::new(ptr::null_mut())}),thread:None});
+        let mut host=Box::new(Self{uris:Mutex::new(vec![]),map:Map{handle:ptr::null_mut(),map:map_uri},unmap:Unmap{handle:ptr::null_mut(),unmap:unmap_uri},schedule:Schedule{handle:ptr::null_mut(),schedule},options:vec![],rate:Box::new(rate),min:Box::new(1),max:Box::new(max as i32),nominal:Box::new(512),features:vec![],pointers:vec![],queues:Arc::new(Queues{worker:OnceLock::new(),jobs:ArrayQueue::new(8),responses:ArrayQueue::new(8),stop:AtomicBool::new(false),handle:AtomicPtr::new(ptr::null_mut()),interface:AtomicPtr::new(ptr::null_mut())}),thread:None});
         let handle=(&mut *host as *mut Host).cast();
         host.map.handle=handle;host.unmap.handle=handle;host.schedule.handle=handle;
         let float=host.id("http://lv2plug.in/ns/ext/atom#Double");let int=host.id("http://lv2plug.in/ns/ext/atom#Int");
@@ -81,12 +86,13 @@ impl Host{
         self.queues.handle.store(handle,Ordering::Release);self.queues.interface.store(interface.cast_mut(),Ordering::Release);
         let q=self.queues.clone();
         self.thread=Some(std::thread::spawn(move||{
+            let _ = q.worker.set(std::thread::current());
             while !q.stop.load(Ordering::Acquire){
                 if let Some(item)=q.jobs.pop(){
                     let interface=q.interface.load(Ordering::Acquire);let handle=q.handle.load(Ordering::Acquire);
                     // SAFETY: stop joins this worker before the plugin is freed.
                     unsafe{((*interface).work)(handle,respond,Arc::as_ptr(&q).cast_mut().cast(),item.size,item.bytes.as_ptr().cast());}
-                }else{std::thread::sleep(std::time::Duration::from_millis(2));}
+                }else{std::thread::park();}
             }
         }));
     }
@@ -101,6 +107,6 @@ impl Host{
         let interface=self.queues.interface.load(Ordering::Acquire);
         if !interface.is_null(){unsafe{if let Some(end)=(*interface).end{end(self.queues.handle.load(Ordering::Acquire));}}}
     }
-    pub fn stop(&mut self){self.queues.stop.store(true,Ordering::Release);if let Some(thread)=self.thread.take(){let _=thread.join();}}
+    pub fn stop(&mut self){self.queues.stop.store(true,Ordering::Release);if let Some(thread)=self.thread.take(){thread.thread().unpark();let _=thread.join();}}
 }
 impl Drop for Host{fn drop(&mut self){self.stop();}}

@@ -1,4 +1,7 @@
-use alixer_core::{dsp::Processor, *};
+use alixer_core::{
+    dsp::{OutputHandle, Processor},
+    *,
+};
 use anyhow::{Result, bail};
 use pipewire::{self as pw, properties::properties};
 use std::{
@@ -7,7 +10,7 @@ use std::{
     ptr,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering},
     },
 };
 
@@ -25,12 +28,16 @@ struct RouteControls {
 }
 struct Plan {
     processor: Processor,
-    inputs: Vec<(Id, usize, *mut c_void)>,
-    outputs: Vec<(String, usize, *mut c_void)>,
-    controls: Vec<(Id, Arc<Controls>)>,
-    route_controls: Vec<(Id, Arc<RouteControls>)>,
-    effects: Vec<(Id, Vec<alixer_lv2::Instance>)>,
-    effect_indices: BTreeMap<Id, usize>,
+    inputs: Vec<(usize, usize, *mut c_void)>,
+    fed_strips: Vec<bool>,
+    outputs: Vec<(Option<OutputHandle>, *mut c_void)>,
+    controls: Vec<(usize, Arc<Controls>)>,
+    meter_controls: Vec<(usize, Arc<Controls>)>,
+    route_controls: Vec<(usize, Arc<RouteControls>)>,
+    controls_version: Arc<AtomicU64>,
+    applied_controls_version: u64,
+    effects: Vec<Vec<alixer_lv2::Instance>>,
+    effect_strips: Vec<usize>,
     transfer: Option<alixer_core::dsp::RuntimeTransfer>,
     reuse_effects: Vec<(usize, usize)>,
     rate: Arc<AtomicU32>,
@@ -38,10 +45,23 @@ struct Plan {
     overflow: Arc<AtomicBool>,
 }
 
-fn effect_indices(scene: &Scene) -> BTreeMap<Id, usize> {
-    scene.strips.iter().enumerate()
+fn effect_strips(scene: &Scene) -> Vec<usize> {
+    scene
+        .strips
+        .iter()
+        .enumerate()
         .filter(|(_, s)| s.inserts.iter().any(|insert| !insert.bypass))
-        .map(|(index, s)| (s.id, index)).collect()
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn needs_latency_compensation(scene: &Scene) -> bool {
+    // Terminal outputs have no outgoing routes, so only non-terminal inserts
+    // can ever create differential latency across parallel paths.
+    scene
+        .strips
+        .iter()
+        .any(|s| !s.kind.terminal() && s.inserts.iter().any(|insert| !insert.bypass))
 }
 
 #[derive(Default)]
@@ -88,7 +108,7 @@ impl Data {
                 .inherit_runtime(&mut self.active.processor, transfer);
         }
         for &(new, old) in &next.reuse_effects {
-            std::mem::swap(&mut next.effects[new].1, &mut self.active.effects[old].1);
+            std::mem::swap(&mut next.effects[new], &mut self.active.effects[old]);
         }
         let old = std::mem::replace(&mut self.active, next);
         self.handoff
@@ -118,7 +138,8 @@ pub struct Render {
     next_output: usize,
     controls: BTreeMap<Id, Arc<Controls>>,
     route_controls: BTreeMap<Id, Arc<RouteControls>>,
-    parameters: BTreeMap<(Id, Id, String), Arc<AtomicU32>>,
+    controls_version: Arc<AtomicU64>,
+    parameters: BTreeMap<(Id, Id), BTreeMap<String, Arc<AtomicU32>>>,
     meters: BTreeMap<(Id, Id, String), Arc<AtomicU32>>,
     pub name: String,
     input_names: BTreeMap<(Id, usize), String>,
@@ -140,7 +161,7 @@ unsafe extern "C" fn process(data: *mut c_void, position: *mut pw::spa::sys::spa
         let rate = (*position).clock.rate.denom as f32;
         data.rate.store(rate as u32, Ordering::Relaxed);
         if frames > MAX_FRAMES || rate as u32 != data.expected_rate {
-            for (_, _, port) in &data.outputs {
+            for (_, port) in &data.outputs {
                 let out = pw::sys::pw_filter_get_dsp_buffer(*port, frames as u32).cast::<f32>();
                 if !out.is_null() {
                     ptr::write_bytes(out, 0, frames);
@@ -148,73 +169,83 @@ unsafe extern "C" fn process(data: *mut c_void, position: *mut pw::spa::sys::spa
             }
             return;
         }
-        data.processor.clear_frames(frames);
-        for (id, ch, port) in &data.inputs {
-            let input = pw::sys::pw_filter_get_dsp_buffer(*port, frames as u32).cast::<f32>();
-            if !input.is_null() {
-                if let Some(buffer) = data.processor.input(*id, *ch) {
+        data.processor.clear_frames_except(frames, &data.fed_strips);
+        for &(strip_idx, ch, port) in &data.inputs {
+            let input = pw::sys::pw_filter_get_dsp_buffer(port, frames as u32).cast::<f32>();
+            if let Some(buffer) = data.processor.input_by_index(strip_idx, ch) {
+                if !input.is_null() {
                     buffer[..frames].copy_from_slice(std::slice::from_raw_parts(input, frames));
+                } else {
+                    buffer[..frames].fill(0.0);
                 }
             }
         }
-        for (id, c) in &data.controls {
-            data.processor.set_controls(
-                *id,
-                f32::from_bits(c.gain.load(Ordering::Relaxed)),
-                c.mute.load(Ordering::Relaxed),
-                c.solo.load(Ordering::Relaxed),
-            );
+        let version = data.controls_version.load(Ordering::Acquire);
+        if version != data.applied_controls_version {
+            data.applied_controls_version = version;
+            for (strip_idx, c) in &data.controls {
+                data.processor.set_controls_by_index(
+                    *strip_idx,
+                    f32::from_bits(c.gain.load(Ordering::Relaxed)),
+                    c.mute.load(Ordering::Relaxed),
+                    c.solo.load(Ordering::Relaxed),
+                );
+            }
+            for (route_idx, c) in &data.route_controls {
+                data.processor.set_route_controls_by_index(
+                    *route_idx,
+                    f32::from_bits(c.gain.load(Ordering::Relaxed)),
+                    if c.pre.load(Ordering::Relaxed) {
+                        Tap::Pre
+                    } else {
+                        Tap::Post
+                    },
+                );
+            }
         }
-        for (id, c) in &data.route_controls {
-            data.processor.set_route_controls(
-                *id,
-                f32::from_bits(c.gain.load(Ordering::Relaxed)),
-                if c.pre.load(Ordering::Relaxed) {
-                    Tap::Pre
-                } else {
-                    Tap::Post
-                },
-            );
-        }
-        for (&id, &index) in &data.effect_indices {
-            let chain = &data.effects[index].1;
-            data.processor
-                .set_latency(id, chain.iter().map(|i| i.latency()).sum());
+        for &strip_idx in &data.effect_strips {
+            let latency = data.effects[strip_idx].iter().map(|i| i.latency()).sum();
+            data.processor.set_latency_by_index(strip_idx, latency);
         }
         let effects = &mut data.effects;
-        let effect_indices = &data.effect_indices;
         data.processor
-            .process_with(frames, rate.max(1.0), |id, channels, frames| {
-                if let Some(&index) = effect_indices.get(&id) {
-                    for effect in &mut effects[index].1 {
+            .process_indexed(frames, rate.max(1.0), |strip_idx, _, channels, frames| {
+                if !effects[strip_idx].is_empty() {
+                    for effect in &mut effects[strip_idx] {
                         effect.run(channels, frames);
                     }
                 }
             });
         data.overflow
             .store(data.processor.latency_overflow(), Ordering::Relaxed);
-        for (name, ch, port) in &data.outputs {
-            let output = pw::sys::pw_filter_get_dsp_buffer(*port, frames as u32).cast::<f32>();
+        for &(handle, port) in &data.outputs {
+            let output = pw::sys::pw_filter_get_dsp_buffer(port, frames as u32).cast::<f32>();
             if !output.is_null() {
-                data.processor
-                    .output(name, *ch, std::slice::from_raw_parts_mut(output, frames));
+                let slice = std::slice::from_raw_parts_mut(output, frames);
+                if let Some(handle) = handle {
+                    data.processor.output_by_handle(handle, slice);
+                } else {
+                    slice.fill(0.0);
+                }
             }
         }
         if metering {
-            for (id, c) in &data.controls {
-                let peak = data.processor.peak(*id, frames).to_bits();
+            for (strip_idx, c) in &data.meter_controls {
+                let mut peak = 0u32;
+                for (ch, channel) in c.channels.iter().enumerate() {
+                    let value = data
+                        .processor
+                        .channel_peak_by_index(*strip_idx, ch, frames)
+                        .to_bits();
+                    channel.store(value, Ordering::Relaxed);
+                    peak = peak.max(value);
+                }
                 if hold_peaks {
                     // Event sounds can finish between telemetry ticks. Keep
                     // their highest nonnegative peak until it is consumed.
                     c.peak.fetch_max(peak, Ordering::Relaxed);
                 } else {
                     c.peak.store(peak, Ordering::Relaxed);
-                }
-                for (ch, peak) in c.channels.iter().enumerate() {
-                    peak.store(
-                        data.processor.channel_peak(*id, ch, frames).to_bits(),
-                        Ordering::Relaxed,
-                    );
                 }
             }
         }
@@ -229,7 +260,15 @@ impl Render {
         sample_rate: u32,
         metering: Arc<super::Metering>,
     ) -> Result<Self> {
-        Self::new_named(core, scene, suspended, sample_rate, metering, "alixer.engine", Some(active_streams))
+        Self::new_named(
+            core,
+            scene,
+            suspended,
+            sample_rate,
+            metering,
+            "alixer.engine",
+            Some(active_streams),
+        )
     }
     /// An unrouted hardware input gets its own clock domain for UI previews.
     pub fn new_preview(
@@ -238,7 +277,15 @@ impl Render {
         sample_rate: u32,
         metering: Arc<super::Metering>,
     ) -> Result<Self> {
-        Self::new_named(core, scene, &BTreeSet::new(), sample_rate, metering, "alixer.preview", None)
+        Self::new_named(
+            core,
+            scene,
+            &BTreeSet::new(),
+            sample_rate,
+            metering,
+            "alixer.preview",
+            None,
+        )
     }
     pub fn new_event(
         core: &pw::core::CoreRc,
@@ -246,7 +293,15 @@ impl Render {
         sample_rate: u32,
         metering: Arc<super::Metering>,
     ) -> Result<Self> {
-        Self::new_named(core, scene, &BTreeSet::new(), sample_rate, metering, "alixer.system", None)
+        Self::new_named(
+            core,
+            scene,
+            &BTreeSet::new(),
+            sample_rate,
+            metering,
+            "alixer.system",
+            None,
+        )
     }
     fn new_named(
         core: &pw::core::CoreRc,
@@ -258,7 +313,9 @@ impl Render {
         active_streams: Option<&BTreeSet<Id>>,
     ) -> Result<Self> {
         let mut mixer_scene = scene.clone();
-        mixer_scene.strips.retain(|s| s.kind != StripKind::SystemSounds);
+        mixer_scene
+            .strips
+            .retain(|s| s.kind != StripKind::SystemSounds);
         let scene = &mixer_scene;
         let mut effective = scene.clone();
         for s in &mut effective.strips {
@@ -295,8 +352,8 @@ impl Render {
                 )
             })
             .collect();
-        let mut effects = vec![];
-        let mut parameters = BTreeMap::new();
+        let mut effects = Vec::with_capacity(effective.strips.len());
+        let mut parameters: BTreeMap<(Id, Id), BTreeMap<String, Arc<AtomicU32>>> = BTreeMap::new();
         let mut meters = BTreeMap::new();
         let mut warnings = vec![];
         for strip in &effective.strips {
@@ -314,37 +371,61 @@ impl Render {
                         continue;
                     }
                 };
-                for (symbol, value) in &instance.parameters {
-                    parameters.insert((strip.id, insert.id, symbol.clone()), value.clone());
+                if !instance.parameters.is_empty() {
+                    parameters.insert((strip.id, insert.id), instance.parameters.clone());
                 }
                 for (symbol, value) in &instance.meters {
                     meters.insert((strip.id, insert.id, symbol.clone()), value.clone());
                 }
                 chain.push(instance);
             }
-            effects.push((strip.id, chain));
+            effects.push(chain);
         }
+        let latency_compensation = needs_latency_compensation(&effective);
+        let processor = Processor::new_for_render(
+            effective,
+            MAX_FRAMES,
+            active_streams,
+            latency_compensation,
+        )?;
+        let plan_controls: Vec<(usize, Arc<Controls>)> = scene
+            .strips
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, controls[&s.id].clone()))
+            .collect();
+        let meter_controls: Vec<(usize, Arc<Controls>)> = plan_controls
+            .iter()
+            .filter(|(i, _)| processor.strip_active(*i))
+            .cloned()
+            .collect();
+        let plan_route_controls: Vec<(usize, Arc<RouteControls>)> = scene
+            .routes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| processor.route_active(*i))
+            .map(|(i, r)| (i, route_controls[&r.id].clone()))
+            .collect();
         let rate = Arc::new(AtomicU32::new(sample_rate));
         let overflow = Arc::new(AtomicBool::new(false));
+        let controls_version = Arc::new(AtomicU64::new(1));
         let handoff = Arc::new(Handoff::default());
         let mut data = Box::new(Data {
             metering,
             hold_peaks: prefix == "alixer.system",
             handoff: handoff.clone(),
             active: Box::new(Plan {
-                processor: match active_streams {
-                    Some(active) => Processor::new_active(effective, MAX_FRAMES, active)?,
-                    None => Processor::new(effective, MAX_FRAMES)?,
-                },
+                fed_strips: vec![false; scene.strips.len()],
+                processor,
                 inputs: vec![],
                 outputs: vec![],
-                controls: controls.iter().map(|(id, c)| (*id, c.clone())).collect(),
-                route_controls: route_controls
-                    .iter()
-                    .map(|(id, c)| (*id, c.clone()))
-                    .collect(),
+                controls: plan_controls,
+                meter_controls,
+                route_controls: plan_route_controls,
+                controls_version: controls_version.clone(),
+                applied_controls_version: 0,
                 effects,
-                effect_indices: effect_indices(scene),
+                effect_strips: effect_strips(scene),
                 transfer: None,
                 reuse_effects: vec![],
                 rate: rate.clone(),
@@ -395,6 +476,7 @@ impl Render {
             next_output: 0,
             controls,
             route_controls,
+            controls_version,
             parameters,
             meters,
             name,
@@ -404,9 +486,17 @@ impl Render {
             rate,
             overflow,
         };
-        for strip in scene.strips.iter().filter(|s| {
-            matches!(s.kind, StripKind::Stream | StripKind::Input) && !suspended.contains(&s.id)
-        }) {
+        for (strip_idx, strip) in scene.strips.iter().enumerate() {
+            if !matches!(strip.kind, StripKind::Stream | StripKind::Input)
+                || suspended.contains(&strip.id)
+            {
+                continue;
+            }
+            let active = strip.kind != StripKind::Stream
+                || active_streams.is_none_or(|ids| ids.contains(&strip.id));
+            if active {
+                this._data.active.fed_strips[strip_idx] = true;
+            }
             for ch in 0..strip.channels.len() {
                 let name = format!("in_{}_{}", strip.id.simple(), ch);
                 let port = this.port(
@@ -418,8 +508,8 @@ impl Render {
                         "false"
                     },
                 )?;
-                if strip.kind != StripKind::Stream || active_streams.is_none_or(|ids| ids.contains(&strip.id)) {
-                    this._data.active.inputs.push((strip.id, ch, port));
+                if active {
+                    this._data.active.inputs.push((strip_idx, ch, port));
                 }
                 this.input_ports.insert((strip.id, ch), port);
                 this.input_names.insert((strip.id, ch), name);
@@ -446,7 +536,8 @@ impl Render {
         for (output, ch) in outputs {
             let name = format!("out_{}", this.outputs.len());
             let port = this.port(&name, true, "true")?;
-            this._data.active.outputs.push((output.clone(), ch, port));
+            let handle = this._data.active.processor.output_handle(&output, ch);
+            this._data.active.outputs.push((handle, port));
             this.output_ports
                 .insert((output.clone(), ch), (port, name.clone()));
             this.next_output += 1;
@@ -536,7 +627,9 @@ impl Render {
         sample_rate: u32,
     ) -> Result<Reconfigure> {
         let mut mixer_scene = scene.clone();
-        mixer_scene.strips.retain(|s| s.kind != StripKind::SystemSounds);
+        mixer_scene
+            .strips
+            .retain(|s| s.kind != StripKind::SystemSounds);
         let scene = &mixer_scene;
         self.reclaim();
         if self.in_flight {
@@ -573,24 +666,35 @@ impl Render {
                 s.mute = true;
             }
         }
-        let processor = Processor::new_active(effective, MAX_FRAMES, active_streams)?;
+        let latency_compensation = needs_latency_compensation(&effective);
+        let processor = Processor::new_for_render(
+            effective,
+            MAX_FRAMES,
+            Some(active_streams),
+            latency_compensation,
+        )?;
         let transfer = processor.prepare_transfer(&self.scene);
         let controls: BTreeMap<_, _> = scene
             .strips
             .iter()
             .map(|s| {
-                (
-                    s.id,
-                    self.controls.get(&s.id).cloned().unwrap_or_else(|| {
-                        Arc::new(Controls {
-                            gain: AtomicU32::new(s.gain.to_bits()),
-                            mute: AtomicBool::new(s.mute),
-                            solo: AtomicBool::new(s.solo),
-                            peak: AtomicU32::new(0),
-                            channels: s.channels.iter().map(|_| AtomicU32::new(0)).collect(),
-                        })
-                    }),
-                )
+                let c = self.controls.get(&s.id).cloned().unwrap_or_else(|| {
+                    Arc::new(Controls {
+                        gain: AtomicU32::new(s.gain.to_bits()),
+                        mute: AtomicBool::new(s.mute),
+                        solo: AtomicBool::new(s.solo),
+                        peak: AtomicU32::new(0),
+                        channels: s.channels.iter().map(|_| AtomicU32::new(0)).collect(),
+                    })
+                });
+                if s.kind == StripKind::Stream && !active_streams.contains(&s.id) {
+                    // Offline streams are skipped by the RT metering loop; clear stale peaks.
+                    c.peak.store(0, Ordering::Relaxed);
+                    for ch in &c.channels {
+                        ch.store(0, Ordering::Relaxed);
+                    }
+                }
+                (s.id, c)
             })
             .collect();
         let route_controls: BTreeMap<_, _> = scene
@@ -609,10 +713,17 @@ impl Render {
             })
             .collect();
         let mut inputs = vec![];
+        let mut fed_strips = vec![false; scene.strips.len()];
         let mut input_names = BTreeMap::new();
-        for s in scene.strips.iter().filter(|s| {
-            matches!(s.kind, StripKind::Stream | StripKind::Input) && !suspended.contains(&s.id)
-        }) {
+        for (strip_idx, s) in scene.strips.iter().enumerate() {
+            if !matches!(s.kind, StripKind::Stream | StripKind::Input) || suspended.contains(&s.id)
+            {
+                continue;
+            }
+            let active = s.kind != StripKind::Stream || active_streams.contains(&s.id);
+            if active {
+                fed_strips[strip_idx] = true;
+            }
             for ch in 0..s.channels.len() {
                 let key = (s.id, ch);
                 let name = format!("in_{}_{}", s.id.simple(), ch);
@@ -631,8 +742,8 @@ impl Render {
                     self.input_ports.insert(key, port);
                     port
                 };
-                if s.kind != StripKind::Stream || active_streams.contains(&s.id) {
-                    inputs.push((s.id, ch, port));
+                if active {
+                    inputs.push((strip_idx, ch, port));
                 }
                 input_names.insert(key, name);
             }
@@ -668,44 +779,64 @@ impl Render {
                     .insert((key.clone(), ch), (port, name.clone()));
                 (port, name)
             };
-            outputs.push((key.clone(), ch, port));
+            let handle = processor.output_handle(&key, ch);
+            outputs.push((handle, port));
             output_names.push((key, ch, name));
         }
+        let prev_strip_indices: BTreeMap<Id, usize> = self
+            .scene
+            .strips
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.id, i))
+            .collect();
         let reuse_effects = scene
             .strips
             .iter()
             .enumerate()
-            .filter_map(|(new, s)| {
-                self.scene
-                    .strips
-                    .iter()
-                    .position(|old| old.id == s.id)
-                    .map(|old| (new, old))
-            })
+            .filter_map(|(new, s)| prev_strip_indices.get(&s.id).map(|&old| (new, old)))
+            .collect();
+        let plan_controls: Vec<(usize, Arc<Controls>)> = scene
+            .strips
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, controls[&s.id].clone()))
+            .collect();
+        let meter_controls: Vec<(usize, Arc<Controls>)> = plan_controls
+            .iter()
+            .filter(|(i, _)| processor.strip_active(*i))
+            .cloned()
+            .collect();
+        let plan_route_controls: Vec<(usize, Arc<RouteControls>)> = scene
+            .routes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| processor.route_active(*i))
+            .map(|(i, r)| (i, route_controls[&r.id].clone()))
             .collect();
         let plan = Box::new(Plan {
             processor,
             inputs,
+            fed_strips,
             outputs,
-            controls: controls.iter().map(|(id, c)| (*id, c.clone())).collect(),
-            route_controls: route_controls
-                .iter()
-                .map(|(id, c)| (*id, c.clone()))
-                .collect(),
-            effects: scene.strips.iter().map(|s| (s.id, vec![])).collect(),
-            effect_indices: effect_indices(scene),
+            controls: plan_controls,
+            meter_controls,
+            route_controls: plan_route_controls,
+            controls_version: self.controls_version.clone(),
+            applied_controls_version: 0,
+            effects: (0..scene.strips.len()).map(|_| vec![]).collect(),
+            effect_strips: effect_strips(scene),
             transfer: Some(transfer),
             reuse_effects,
             rate: self.rate.clone(),
             expected_rate: sample_rate,
             overflow: self.overflow.clone(),
         });
+        let strip_ids: BTreeSet<Id> = scene.strips.iter().map(|s| s.id).collect();
         self.controls = controls;
         self.route_controls = route_controls;
-        self.parameters
-            .retain(|(id, _, _), _| scene.strip(*id).is_some());
-        self.meters
-            .retain(|(id, _, _), _| scene.strip(*id).is_some());
+        self.parameters.retain(|(id, _), _| strip_ids.contains(id));
+        self.meters.retain(|(id, _, _), _| strip_ids.contains(id));
         self.input_names = input_names;
         self.outputs = output_names;
         self.scene = scene.clone();
@@ -721,33 +852,48 @@ impl Render {
 
     pub fn update_controls(&self, scene: &Scene) {
         for route in &scene.routes {
-            if let Some(c) = self.route_controls.get(&route.id) {
-                c.gain.store(route.gain.to_bits(), Ordering::Relaxed);
-                c.pre.store(route.tap == Tap::Pre, Ordering::Relaxed);
-            }
+            self.store_route(route);
         }
         for strip in &scene.strips {
-            if let Some(c) = self.controls.get(&strip.id) {
-                c.gain.store(strip.gain.to_bits(), Ordering::Relaxed);
-                c.mute.store(
-                    strip.mute || self.suspended.contains(&strip.id),
-                    Ordering::Relaxed,
-                );
-                c.solo.store(strip.solo, Ordering::Relaxed);
-            }
-            for insert in &strip.inserts {
+            self.store_strip(strip);
+        }
+        self.controls_version.fetch_add(1, Ordering::Release);
+    }
+    pub fn update_route(&self, route: &Route) {
+        self.store_route(route);
+        self.controls_version.fetch_add(1, Ordering::Release);
+    }
+    pub fn update_strip(&self, strip: &Strip) {
+        self.store_strip(strip);
+        self.controls_version.fetch_add(1, Ordering::Release);
+    }
+    fn store_route(&self, route: &Route) {
+        if let Some(c) = self.route_controls.get(&route.id) {
+            c.gain.store(route.gain.to_bits(), Ordering::Relaxed);
+            c.pre.store(route.tap == Tap::Pre, Ordering::Relaxed);
+        }
+    }
+    fn store_strip(&self, strip: &Strip) {
+        if let Some(c) = self.controls.get(&strip.id) {
+            c.gain.store(strip.gain.to_bits(), Ordering::Relaxed);
+            c.mute.store(
+                strip.mute || self.suspended.contains(&strip.id),
+                Ordering::Relaxed,
+            );
+            c.solo.store(strip.solo, Ordering::Relaxed);
+        }
+        for insert in &strip.inserts {
+            if let Some(params) = self.parameters.get(&(strip.id, insert.id)) {
                 for (symbol, value) in &insert.controls {
-                    if let Some(control) =
-                        self.parameters.get(&(strip.id, insert.id, symbol.clone()))
-                    {
+                    if let Some(control) = params.get(symbol.as_str()) {
                         control.store(value.to_bits(), Ordering::Relaxed);
                     }
                 }
             }
         }
     }
-    pub fn input_name(&self, id: Id, ch: usize) -> Option<String> {
-        self.input_names.get(&(id, ch)).cloned()
+    pub fn input_name(&self, id: Id, ch: usize) -> Option<&str> {
+        self.input_names.get(&(id, ch)).map(String::as_str)
     }
     pub fn plugin_meters(&self) -> Vec<(Id, String, f32)> {
         self.meters
@@ -769,12 +915,13 @@ impl Render {
             }
     }
     pub fn peaks(&self) -> Vec<(Id, f32)> {
+        let running = self.running();
         self.controls
             .iter()
             .map(|(id, c)| {
                 (
                     *id,
-                    if self.running() {
+                    if running {
                         f32::from_bits(c.peak.load(Ordering::Relaxed))
                     } else {
                         0.0
@@ -785,11 +932,13 @@ impl Render {
     }
     pub fn take_peak(&self) -> f32 {
         // Read held event peaks even if the filter has already gone idle.
-        self.controls.values()
+        self.controls
+            .values()
             .map(|c| f32::from_bits(c.peak.swap(0, Ordering::Relaxed)))
             .fold(0.0, f32::max)
     }
     pub fn channel_peaks(&self) -> Vec<(Id, Vec<f32>)> {
+        let running = self.running();
         self.controls
             .iter()
             .map(|(id, c)| {
@@ -798,7 +947,7 @@ impl Render {
                     c.channels
                         .iter()
                         .map(|p| {
-                            if self.running() {
+                            if running {
                                 f32::from_bits(p.load(Ordering::Relaxed))
                             } else {
                                 0.0
@@ -827,7 +976,8 @@ impl Render {
         self._data.activate_pending();
         self.reclaim();
         let mut result = vec![];
-        for (strip, chain) in &mut self._data.active.effects {
+        for (strip_idx, chain) in self._data.active.effects.iter_mut().enumerate() {
+            let strip = self.scene.strips[strip_idx].id;
             for instance in chain {
                 let path = root
                     .join("plugins")
@@ -835,7 +985,7 @@ impl Render {
                     .join(Id::new_v4().to_string());
                 match instance.save_state(&path) {
                     Ok(path) => result.push(super::PluginState {
-                        strip: *strip,
+                        strip,
                         insert: instance.id,
                         path,
                     }),
@@ -865,17 +1015,22 @@ mod tests {
     #[test]
     fn handover_defers_destruction_and_bounds_pending_work() {
         let rate = Arc::new(AtomicU32::new(48000));
+        let controls_version = Arc::new(AtomicU64::new(1));
         let make_plan = |scene: &Scene, previous: Option<&Scene>| {
             let processor = Processor::new(scene.clone(), 64).unwrap();
             let transfer = previous.map(|old| processor.prepare_transfer(old));
             Box::new(Plan {
                 processor,
                 inputs: vec![],
+                fed_strips: vec![false; scene.strips.len()],
                 outputs: vec![],
                 controls: vec![],
+                meter_controls: vec![],
                 route_controls: vec![],
-                effects: scene.strips.iter().map(|s| (s.id, vec![])).collect(),
-                effect_indices: effect_indices(scene),
+                controls_version: controls_version.clone(),
+                applied_controls_version: 0,
+                effects: (0..scene.strips.len()).map(|_| vec![]).collect(),
+                effect_strips: effect_strips(scene),
                 transfer,
                 reuse_effects: vec![],
                 rate: rate.clone(),
