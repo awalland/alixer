@@ -430,6 +430,26 @@ wireplumber.profiles = { main = { custom.alixer-output-name-test = required } }
             wait(lambda:any(p[1]>.01 for p in snapshot()["peaks"]),"admitted muted stream resumes normally")
             pulse_player.terminate();pulse_player.wait(timeout=5)
             wait(lambda:not playback_sinks(),"returning PulseAudio sink collected")
+            # Simultaneous identical PulseAudio streams (e.g. Chromium/WebEx
+            # opening several "Playback" pipelines) inherit client identity,
+            # use the app name instead of generic "Playback", and share one strip.
+            browser_a=spawn(["paplay","--client-name=Brave","--stream-name=Playback","--device=test.speakers",str(path)])
+            browser_b=spawn(["paplay","--client-name=Brave","--stream-name=Playback","--device=test.speakers",str(path)])
+            wait(lambda:len([s for s in snapshot()["observation"]["streams"] if s["managed"] and s["identity"]["name"]=="Brave"])==2,"identical PulseAudio streams inherit client name and are admitted")
+            brave_state=snapshot()
+            brave_streams=[s for s in brave_state["observation"]["streams"] if s["identity"]["name"]=="Brave"]
+            assert all(s["identity"]["application"]!="Unknown application" for s in brave_streams),brave_streams
+            assert len(brave_state["active_streams"])==1,f"expected coalesced strip, got {brave_state['active_streams']}"
+            assert len(playback_sinks())==1,"coalesced streams must share one ingress sink"
+            brave_strip=brave_state["active_streams"][0]
+            assert next(s for s in brave_state["scene"]["strips"] if s["id"]==brave_strip)["name"]=="Brave"
+            browser_b.terminate();browser_b.wait(timeout=5)
+            wait(lambda:len([s for s in snapshot()["observation"]["streams"] if s["identity"]["name"]=="Brave"])==1,"sibling PulseAudio stream exited")
+            assert snapshot()["active_streams"]==[brave_strip],"remaining sibling keeps the shared strip active"
+            assert not snapshot()["conflicts"],"partial teardown of coalesced streams must not raise conflicts"
+            wait(lambda:any(p[1]>.01 for p in snapshot()["peaks"]),"remaining sibling continues playing")
+            browser_a.terminate();browser_a.wait(timeout=5)
+            wait(lambda:not playback_sinks(),"shared PulseAudio sink collected after last sibling exits")
             if "ALIXER_TEST_BIN_DIR" in os.environ:
                 # Simulate package removal: the user fragment survives, but the
                 # package-owned script is no longer on WirePlumber's data path.

@@ -22,14 +22,44 @@ SimpleEventHook {
   end,
 }:register()
 
+local function non_empty(v)
+  if v and tostring(v):match("%S") then return tostring(v) end
+  return nil
+end
+local function is_generic_stream_name(name)
+  if not name then return true end
+  local lower = tostring(name):match("^%s*(.-)%s*$"):lower()
+  return lower == "" or lower == "playback" or lower == "playback stream"
+    or lower == "audiostream" or lower == "audio stream"
+end
 local function remembered_target(props)
   local metadata = cutils.get_default_metadata_object()
   local content = metadata and metadata:find(0, "alixer.saved-targets")
   if not content then return nil end
   local ok, entries = pcall(function() return Json.Raw(content):parse() end)
   if not ok then return nil end
-  local application = props["application.id"] or props["application.process.binary"] or props["application.name"]
-  local name = props["media.name"] or props["node.description"] or props["node.name"]
+  local client = props["client.id"] and cutils.get_object_manager("client"):lookup {
+    Constraint { "object.id", "=", tostring(props["client.id"]) },
+  }
+  local cprops = client and client.properties or {}
+  local application = non_empty(props["application.id"])
+    or non_empty(props["application.process.binary"])
+    or non_empty(props["application.name"])
+    or non_empty(cprops["application.id"])
+    or non_empty(cprops["application.process.binary"])
+    or non_empty(cprops["application.name"])
+    or non_empty(props["node.name"])
+    or "Unknown application"
+  local raw_name = non_empty(props["media.name"])
+    or non_empty(props["node.description"])
+    or non_empty(props["node.name"])
+  local app_label = non_empty(props["application.name"])
+    or non_empty(cprops["application.name"])
+    or non_empty(props["node.description"])
+    or non_empty(props["node.name"])
+    or non_empty(cprops["application.process.binary"])
+    or non_empty(cprops["application.id"])
+  local name = (is_generic_stream_name(raw_name) and app_label) or raw_name or ""
   local target = nil
   for _, entry in ipairs(entries or {}) do
     if entry.application == application and entry.name == name then

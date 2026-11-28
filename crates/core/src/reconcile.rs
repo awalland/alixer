@@ -166,8 +166,12 @@ pub fn reconcile(
     result.conflicts.retain(|c| c.strip.is_none_or(|id| !old_events.contains(&id)));
     let system = result.scene.strips.iter().find(|s| s.kind == StripKind::SystemSounds)
         .cloned().unwrap_or_else(|| Strip::new("System sounds", StripKind::SystemSounds, vec!["FL".into(), "FR".into()]));
-    let mut claimed = BTreeSet::new();
-    let saved_ids: BTreeSet<Id> = saved.strips.iter().map(|s| s.id).collect();
+    let saved_index: BTreeMap<Id, usize> = saved
+        .strips
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| (s.id, idx))
+        .collect();
     let baseline_bound_ids: BTreeSet<Id> = baseline.bindings.values().copied().collect();
     let baseline_streams: BTreeMap<(&str, &str), &StreamObservation> = baseline
         .observation
@@ -176,100 +180,111 @@ pub fn reconcile(
         .map(|s| ((s.runtime.epoch.as_str(), s.runtime.serial.as_str()), s))
         .collect();
     let actual_outputs: BTreeSet<&str> = actual.outputs.iter().map(|o| o.key.as_str()).collect();
-    let reserved: BTreeMap<Id, String> = actual
-        .streams
-        .iter()
-        .filter_map(|s| {
-            let key = runtime_key(&s.runtime);
-            baseline.bindings.get(&key).map(|id| (*id, key))
-        })
-        .collect();
-    let mut returning_counts: BTreeMap<&Identity, usize> = BTreeMap::new();
+    // Concurrent streams with identical identity share one strip instead of
+    // multiplying anonymous channels (e.g. Chromium/WebRTC playback pipelines).
+    let mut exact_by_identity: BTreeMap<&Identity, Id> = BTreeMap::new();
     for s in &actual.streams {
         if s.identity.is_system_sound() {
             continue;
         }
         let key = runtime_key(&s.runtime);
-        if !baseline
+        if let Some(&id) = baseline
             .bindings
             .get(&key)
-            .is_some_and(|id| saved_ids.contains(id))
+            .filter(|id| saved_index.contains_key(id))
         {
-            *returning_counts.entry(&s.identity).or_insert(0) += 1;
+            exact_by_identity
+                .entry(&s.identity)
+                .and_modify(|current| {
+                    if saved_index.get(&id) < saved_index.get(current) {
+                        *current = id;
+                    }
+                })
+                .or_insert(id);
         }
     }
+    let mut resolved_by_identity: BTreeMap<&Identity, Id> = BTreeMap::new();
     for stream in &actual.streams {
         let key = runtime_key(&stream.runtime);
         if stream.identity.is_system_sound() {
             result.bindings.insert(key, system.id);
             continue;
         }
-        let exact = baseline
-            .bindings
-            .get(&key)
-            .copied()
-            .filter(|id| saved_ids.contains(id));
-        let available: Vec<_> = saved
-            .strips
-            .iter()
-            .filter(|s| {
-                s.identity.as_ref() == Some(&stream.identity)
-                    && reserved.get(&s.id).is_none_or(|k| k == &key)
-            })
-            .map(|s| s.id)
-            .collect();
-        let candidates: Vec<_> = available.iter().copied().filter(|id| !claimed.contains(id)).collect();
-        // Surviving incarnations already have reserved strips. Only unmatched
-        // streams compete for the remaining saved settings.
-        let returning = returning_counts.get(&stream.identity).copied().unwrap_or(0);
-        // Browsers can briefly overlap streams when seeking. Once the old node
-        // disappears, prefer the sole recently observed candidate over older,
-        // offline strips left by earlier overlaps.
-        let recent: Vec<_> = candidates
-            .iter()
-            .copied()
-            .filter(|id| baseline_bound_ids.contains(id))
-            .collect();
-        let id = if let Some(id) = exact {
+        let id = if let Some(&id) = resolved_by_identity.get(&stream.identity) {
             id
-        } else if returning == 1 && recent.len() == 1 {
-            recent[0]
-        } else if returning == 1 && candidates.len() == 1 {
-            candidates[0]
-        } else if let Some(&first) = candidates.first().filter(|&&first| {
-            available.len() >= returning
-                && !existing.iter().any(|c| c.strip.is_some_and(|id| available.contains(&id)))
-                && available.iter().all(|&other| equivalent_mix(saved, first, other))
-        }) {
-            // Indistinguishable saved mixes are interchangeable. Reuse an
-            // unclaimed slot instead of growing history on every browser restart.
-            first
+        } else if let Some(&id) = exact_by_identity.get(&stream.identity) {
+            resolved_by_identity.insert(&stream.identity, id);
+            id
         } else {
-            // Ambiguous identity is not an outside routing edit. Use an
-            // independent default strip rather than suspending playback or
-            // assigning another stream's saved controls.
-            let mut strip = Strip::new(
-                &stream.identity.name,
-                StripKind::Stream,
-                stream.identity.channels.clone(),
-            );
-            strip.identity = Some(stream.identity.clone());
-            let id = strip.id;
-            result.scene.strips.push(strip);
-            replace_outputs(&mut result.scene, id, &stream.targets);
+            let candidates: Vec<_> = saved
+                .strips
+                .iter()
+                .filter(|s| {
+                    s.kind == StripKind::Stream && s.identity.as_ref() == Some(&stream.identity)
+                })
+                .map(|s| s.id)
+                .collect();
+            let recent: Vec<_> = candidates
+                .iter()
+                .copied()
+                .filter(|id| baseline_bound_ids.contains(id))
+                .collect();
+            let id = if candidates.len() == 1 {
+                candidates[0]
+            } else if recent.len() == 1 {
+                recent[0]
+            } else if let Some(&first) = candidates.first().filter(|&&first| {
+                !existing
+                    .iter()
+                    .any(|c| c.strip.is_some_and(|id| candidates.contains(&id)))
+                    && candidates
+                        .iter()
+                        .all(|&other| equivalent_mix(saved, first, other))
+            }) {
+                // Indistinguishable saved mixes are interchangeable. Reuse one
+                // slot instead of growing history across restarts.
+                first
+            } else {
+                // Ambiguous saved mixes are not guessed between. Use one
+                // independent default strip for the returning stream group.
+                let mut strip = Strip::new(
+                    &stream.identity.name,
+                    StripKind::Stream,
+                    stream.identity.channels.clone(),
+                );
+                strip.identity = Some(stream.identity.clone());
+                let id = strip.id;
+                result.scene.strips.push(strip);
+                let initial_targets = actual
+                    .streams
+                    .iter()
+                    .find(|s| s.identity == stream.identity && !s.targets.is_empty())
+                    .map_or(stream.targets.as_slice(), |s| s.targets.as_slice());
+                replace_outputs(&mut result.scene, id, initial_targets);
+                id
+            };
+            resolved_by_identity.insert(&stream.identity, id);
             id
         };
-        if !claimed.insert(id) {
-            conflict(
-                &mut result.conflicts,
-                Some(id),
-                "Multiple streams matched the same strip",
-                &stream.targets,
-            );
-            continue;
-        }
         result.bindings.insert(key, id);
         result.external.insert(id, (stream.volume, stream.mute));
+    }
+    let connected_strips: BTreeSet<Id> = actual
+        .streams
+        .iter()
+        .filter_map(|stream| {
+            let id = *result.bindings.get(&runtime_key(&stream.runtime))?;
+            (stream.managed == Some(id) || !stream.targets.is_empty()).then_some(id)
+        })
+        .collect();
+    for stream in &actual.streams {
+        if stream.identity.is_system_sound() {
+            continue;
+        }
+        let key = runtime_key(&stream.runtime);
+        let Some(&id) = result.bindings.get(&key) else {
+            continue;
+        };
         let previous = baseline_streams
             .get(&(stream.runtime.epoch.as_str(), stream.runtime.serial.as_str()))
             .copied();
@@ -305,7 +320,10 @@ pub fn reconcile(
                     replace_outputs(&mut result.scene, id, &stream.targets);
                     result.conflicts.retain(|c| c.strip != Some(id));
                 }
-            } else if previous.targets != stream.targets && stream.targets.is_empty() {
+            } else if previous.targets != stream.targets
+                && stream.targets.is_empty()
+                && !connected_strips.contains(&id)
+            {
                 conflict(
                     &mut result.conflicts,
                     Some(id),
@@ -381,27 +399,30 @@ pub fn replace_outputs(scene: &mut Scene, strip: Id, targets: &[(String, usize, 
 mod tests {
     use super::*;
     #[test]
-    fn equivalent_saved_streams_are_reused_across_restarts_and_overlaps() {
+    fn identical_concurrent_streams_coalesce_into_one_strip_across_restarts() {
         let mut actual = Observation { streams: vec![stream(), stream()], ..Default::default() };
         actual.streams[1].runtime.serial = "43".into();
         let initial = reconcile(&Scene::default(), &Checkpoint::default(), &actual, &[]);
-        assert_eq!(initial.bindings.values().collect::<BTreeSet<_>>().len(), 2);
+        assert_eq!(initial.bindings.values().collect::<BTreeSet<_>>().len(), 1);
         for restart in 0..20 {
             actual.streams[0].runtime.serial = format!("{restart}-a");
             actual.streams[1].runtime.serial = format!("{restart}-b");
             let next = reconcile(&initial.scene, &Checkpoint::default(), &actual, &[]);
-            assert_eq!(next.scene, initial.scene, "identical saved mixes must not accumulate");
-            assert_eq!(next.bindings.values().collect::<BTreeSet<_>>().len(), 2);
+            assert_eq!(next.scene, initial.scene, "identical streams must share one strip without accumulating");
+            assert_eq!(next.bindings.values().collect::<BTreeSet<_>>().len(), 1);
         }
         let mut different = initial.scene.clone();
-        different.routes[0].destination = Destination::Output("other-device".into());
+        let mut second = different.strips[0].clone();
+        second.id = Id::new_v4();
+        different.strips.push(second.clone());
+        replace_outputs(&mut different, second.id, &[("other-device".into(), 0, 0)]);
         actual.streams.truncate(1);
         let next = reconcile(&different, &Checkpoint::default(), &actual, &[]);
         assert_eq!(next.scene.strips.len(), different.strips.len() + 1,
             "different saved routing must not be assigned arbitrarily");
     }
     #[test]
-    fn simultaneous_returns_do_not_compete_for_one_customized_saved_mix() {
+    fn simultaneous_returns_share_their_customized_saved_mix() {
         let mut actual = Observation { streams: vec![stream()], ..Default::default() };
         let mut saved = reconcile(&Scene::default(), &Checkpoint::default(), &actual, &[]).scene;
         let id = saved.strips[0].id;
@@ -410,7 +431,9 @@ mod tests {
         second.runtime.serial = "43".into();
         actual.streams.push(second);
         let next = reconcile(&saved, &Checkpoint::default(), &actual, &[]);
-        assert!(next.bindings.values().all(|&bound| bound != id));
+        assert!(next.conflicts.is_empty());
+        assert_eq!(next.scene, saved);
+        assert!(next.bindings.values().all(|&bound| bound == id));
         assert_eq!(next.scene.strip(id).unwrap().gain, 0.2);
     }
     #[test]
@@ -607,49 +630,56 @@ mod tests {
     }
 
     #[test]
-    fn replacement_reuses_unreserved_strip_while_identical_stream_survives() {
+    fn replacement_and_teardown_keep_shared_strip_without_spurious_disconnect() {
         let mut actual = Observation { streams: vec![stream(), stream()], ..Default::default() };
         actual.streams[1].runtime.serial = "43".into();
         let first = reconcile(&Scene::default(), &Checkpoint::default(), &actual, &[]);
         assert!(first.conflicts.is_empty());
+        let shared = first.bindings[&runtime_key(&actual.streams[0].runtime)];
+        assert_eq!(first.bindings[&runtime_key(&actual.streams[1].runtime)], shared);
         let baseline = Checkpoint { observation: actual.clone(), bindings: first.bindings.clone() };
-        let replaced = first.bindings[&runtime_key(&actual.streams[0].runtime)];
+        // One sibling briefly unlinking during teardown must not flag a disconnect
+        // while another stream on the same strip stays connected.
+        let mut teardown = actual.clone();
+        teardown.streams[0].targets.clear();
+        let tearing = reconcile(&first.scene, &baseline, &teardown, &[]);
+        assert!(tearing.conflicts.is_empty());
+        // Replacing a sibling still binds both to the same shared strip regardless of order.
         actual.streams[0].runtime.serial = "44".into();
         for streams in [actual.streams.clone(), actual.streams.iter().cloned().rev().collect()] {
             let next = reconcile(&first.scene, &baseline, &Observation { streams, ..actual.clone() }, &[]);
             assert!(next.conflicts.is_empty());
             assert_eq!(next.scene, first.scene);
-            assert_eq!(next.bindings[&runtime_key(&actual.streams[0].runtime)], replaced);
-            assert_eq!(next.bindings[&runtime_key(&actual.streams[1].runtime)],
-                first.bindings[&runtime_key(&actual.streams[1].runtime)]);
+            assert_eq!(next.bindings[&runtime_key(&actual.streams[0].runtime)], shared);
+            assert_eq!(next.bindings[&runtime_key(&actual.streams[1].runtime)], shared);
         }
     }
 
     #[test]
-    fn repeated_seeks_reuse_recent_strip_after_browser_streams_overlap() {
+    fn repeated_seeks_reuse_shared_strip_across_browser_overlaps() {
         let mut actual = Observation { streams: vec![stream()], ..Default::default() };
         let first = reconcile(&Scene::default(), &Checkpoint::default(), &actual, &[]);
-        let old = first.bindings[&runtime_key(&actual.streams[0].runtime)];
+        let shared = first.bindings[&runtime_key(&actual.streams[0].runtime)];
         let baseline = Checkpoint { observation: actual.clone(), bindings: first.bindings };
         let mut replacement = stream();
         replacement.runtime.serial = "43".into();
         actual.streams.push(replacement);
         let overlap = reconcile(&first.scene, &baseline, &actual, &[]);
         assert!(overlap.conflicts.is_empty());
-        let id = overlap.bindings[&runtime_key(&actual.streams[1].runtime)];
-        assert_ne!(old, id, "a new stream cannot steal a live stream's strip");
+        assert_eq!(overlap.scene, first.scene, "overlapping identical stream joins the existing strip");
+        assert_eq!(overlap.bindings[&runtime_key(&actual.streams[1].runtime)], shared);
         let baseline = Checkpoint { observation: actual.clone(), bindings: overlap.bindings };
         actual.streams.remove(0);
         let alone = reconcile(&overlap.scene, &baseline, &actual, &[]);
         let mut scene = alone.scene;
-        scene.strips.iter_mut().find(|s| s.id == id).unwrap().gain = 0.3;
+        scene.strips.iter_mut().find(|s| s.id == shared).unwrap().gain = 0.3;
         let mut checkpoint = Checkpoint { observation: actual.clone(), bindings: alone.bindings };
         for serial in 44..50 {
             actual.streams[0].runtime.serial = serial.to_string();
             let next = reconcile(&scene, &checkpoint, &actual, &[]);
             assert!(next.conflicts.is_empty());
             assert_eq!(next.scene, scene, "seeking must retain the mix without adding strips");
-            assert_eq!(next.bindings[&runtime_key(&actual.streams[0].runtime)], id);
+            assert_eq!(next.bindings[&runtime_key(&actual.streams[0].runtime)], shared);
             checkpoint = Checkpoint { observation: actual.clone(), bindings: next.bindings };
         }
     }

@@ -270,6 +270,7 @@ impl Drop for Backend {
 enum ObjectKind {
     #[default]
     Other,
+    Client,
     Node,
     Port,
     Link,
@@ -286,6 +287,7 @@ struct Raw {
     channel_volumes: Vec<f32>,
     control_revision: u64,
     // Pre-parsed numeric properties to avoid repeated string parsing on Graph queries.
+    client_id: Option<u32>,
     node_id: Option<u32>,
     port_id: Option<u32>,
     port_out: Option<bool>,
@@ -296,6 +298,7 @@ struct Raw {
 }
 impl Raw {
     fn refresh_parsed(&mut self) {
+        self.client_id = self.props.get("client.id").and_then(|s| s.parse().ok());
         self.node_id = self.props.get("node.id").and_then(|s| s.parse().ok());
         self.port_id = self.props.get("port.id").and_then(|s| s.parse().ok());
         self.port_out = self
@@ -666,6 +669,11 @@ impl Graph {
                         .and_then(|id| id.parse().ok())
                         .or(managed);
                 }
+                let client_props = node
+                    .client_id
+                    .and_then(|cid| self.objects.get(&cid))
+                    .filter(|o| o.kind == ObjectKind::Client)
+                    .map(|o| &o.props);
                 result.streams.push(StreamObservation {
                     runtime: RuntimeId {
                         epoch: self.epoch.clone(),
@@ -675,27 +683,11 @@ impl Graph {
                             .cloned()
                             .unwrap_or_else(|| id.to_string()),
                     },
-                    identity: Identity {
-                        application: node
-                            .props
-                            .get("application.id")
-                            .or_else(|| node.props.get("application.process.binary"))
-                            .or_else(|| node.props.get("application.name"))
-                            .cloned()
-                            .unwrap_or_else(|| "Unknown application".into()),
-                        name: node
-                            .props
-                            .get("media.name")
-                            .or_else(|| node.props.get("node.description"))
-                            .cloned()
-                            .unwrap_or(name),
-                        role: if system_sounds::is_event(&node.props) {
-                            "event".into()
-                        } else {
-                            node.props.get("media.role").cloned().unwrap_or_default()
-                        },
-                        channels: ports.iter().map(|p| p.2.clone()).collect(),
-                    },
+                    identity: stream_identity(
+                        &node.props,
+                        client_props,
+                        ports.iter().map(|p| p.2.clone()).collect(),
+                    ),
                     volume: node.volume
                         * node
                             .channel_volumes
@@ -842,6 +834,8 @@ fn run(
     let registry = core.get_registry_rc()?;
     let graph = Rc::new(RefCell::new(Graph::default()));
     let proxies: Rc<RefCell<BTreeMap<u32, (pw::node::Node, Box<dyn Listener>)>>> = Rc::default();
+    let client_proxies: Rc<RefCell<BTreeMap<u32, (pw::client::Client, Box<dyn Listener>)>>> =
+        Rc::default();
     let metadata: Rc<RefCell<Option<pw::metadata::Metadata>>> = Rc::default();
     let metadata_listener: Rc<RefCell<Option<Box<dyn Listener>>>> = Rc::default();
     let ready = Rc::new(Cell::new(false));
@@ -875,6 +869,7 @@ fn run(
     let reg = registry.clone();
     let g = graph.clone();
     let keep = proxies.clone();
+    let keep_clients = client_proxies.clone();
     let md = metadata.clone();
     let md_listener = metadata_listener.clone();
     let _listener = registry
@@ -882,6 +877,7 @@ fn run(
         .global(move |obj| {
             let Some(props) = obj.props else { return };
             let kind = match obj.type_ {
+                ObjectType::Client => ObjectKind::Client,
                 ObjectType::Node => ObjectKind::Node,
                 ObjectType::Port => ObjectKind::Port,
                 ObjectType::Link => ObjectKind::Link,
@@ -908,7 +904,29 @@ fn run(
                     },
                 );
             }
-            if obj.type_ == ObjectType::Node {
+            if obj.type_ == ObjectType::Client {
+                if let Ok(client) = reg.bind::<pw::client::Client, _>(obj) {
+                    let id = obj.id;
+                    let ginfo = g.clone();
+                    let listener = client
+                        .add_listener_local()
+                        .info(move |info| {
+                            if let Some(properties) = info.props() {
+                                let mut graph = ginfo.borrow_mut();
+                                if let Some(raw) = graph.objects.get_mut(&id) {
+                                    for (k, v) in properties.iter() {
+                                        raw.props.insert(k.into(), v.into());
+                                    }
+                                    graph.dirty = true;
+                                }
+                            }
+                        })
+                        .register();
+                    keep_clients
+                        .borrow_mut()
+                        .insert(obj.id, (client, Box::new(listener)));
+                }
+            } else if obj.type_ == ObjectType::Node {
                 if let Some(name) = props.get("node.name") {
                     pending.borrow_mut().remove(name);
                 }
@@ -943,6 +961,8 @@ fn run(
                                         updated_name = Some((raw.props.get("node.name").cloned(), v.to_owned()));
                                     } else if k == "object.serial" {
                                         updated_serial = Some((raw.props.get("object.serial").cloned(), v.to_owned()));
+                                    } else if k == "client.id" {
+                                        raw.client_id = v.parse().ok();
                                     }
                                     raw.props.insert(k.into(), v.into());
                                 }
@@ -1059,6 +1079,7 @@ fn run(
         .global_remove({
             let g = graph.clone();
             let keep = proxies.clone();
+            let keep_clients = client_proxies.clone();
             let md = metadata.clone();
             let md_listener = metadata_listener.clone();
             move |id| {
@@ -1092,6 +1113,7 @@ fn run(
                     graph.system_ready.clear();
                 }
                 keep.borrow_mut().remove(&id);
+                keep_clients.borrow_mut().remove(&id);
             }
         })
         .register();
@@ -1810,6 +1832,123 @@ mod tests {
             BTreeSet::from(["scarlett".into(), "headphones".into()])
         );
         assert!(active_outputs(&scene, &BTreeSet::new()).is_empty());
+    }
+    #[test]
+    fn pulse_streams_inherit_client_identity_and_replace_generic_names() {
+        let mut graph = Graph::default();
+        graph.insert_object(
+            282,
+            Raw {
+                kind: ObjectKind::Client,
+                props: BTreeMap::from([
+                    ("application.name".into(), "Brave".into()),
+                    ("application.process.binary".into(), "frankenbrowser".into()),
+                ]),
+                ..Default::default()
+            },
+        );
+        graph.insert_object(
+            106,
+            Raw {
+                kind: ObjectKind::Node,
+                props: BTreeMap::from([
+                    ("client.id".into(), "282".into()),
+                    ("media.class".into(), "Stream/Output/Audio".into()),
+                    ("media.name".into(), "Playback".into()),
+                    ("node.name".into(), "Brave".into()),
+                    ("object.serial".into(), "30004".into()),
+                ]),
+                ..Default::default()
+            },
+        );
+        graph.insert_object(
+            215,
+            Raw {
+                kind: ObjectKind::Port,
+                props: BTreeMap::from([
+                    ("node.id".into(), "106".into()),
+                    ("port.direction".into(), "out".into()),
+                    ("port.id".into(), "0".into()),
+                    ("audio.channel".into(), "FL".into()),
+                ]),
+                ..Default::default()
+            },
+        );
+        let obs = graph.observation();
+        assert_eq!(obs.streams.len(), 1);
+        assert_eq!(obs.streams[0].identity.application, "frankenbrowser");
+        assert_eq!(obs.streams[0].identity.name, "Brave");
+
+        // Specific media names (e.g., tab titles) are kept even when client info exists.
+        graph.objects.get_mut(&106).unwrap().props.insert(
+            "media.name".into(),
+            "Some Video - YouTube".into(),
+        );
+        let obs = graph.observation();
+        assert_eq!(obs.streams[0].identity.application, "frankenbrowser");
+        assert_eq!(obs.streams[0].identity.name, "Some Video - YouTube");
+
+        // Native node-level application.name takes precedence over client binary.
+        graph.objects.get_mut(&106).unwrap().props.insert(
+            "application.name".into(),
+            "Spotify".into(),
+        );
+        let obs = graph.observation();
+        assert_eq!(obs.streams[0].identity.application, "Spotify");
+    }
+}
+fn non_empty(value: Option<&String>) -> Option<&str> {
+    value.map(String::as_str).filter(|s| !s.trim().is_empty())
+}
+fn is_generic_stream_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("playback")
+        || trimmed.eq_ignore_ascii_case("playback stream")
+        || trimmed.eq_ignore_ascii_case("audiostream")
+        || trimmed.eq_ignore_ascii_case("audio stream")
+}
+fn stream_identity(
+    node_props: &BTreeMap<String, String>,
+    client_props: Option<&BTreeMap<String, String>>,
+    channels: Vec<String>,
+) -> Identity {
+    let node_app = non_empty(node_props.get("application.id"))
+        .or_else(|| non_empty(node_props.get("application.process.binary")))
+        .or_else(|| non_empty(node_props.get("application.name")));
+    let client_app = client_props.and_then(|c| {
+        non_empty(c.get("application.id"))
+            .or_else(|| non_empty(c.get("application.process.binary")))
+            .or_else(|| non_empty(c.get("application.name")))
+    });
+    let application = node_app
+        .or(client_app)
+        .or_else(|| non_empty(node_props.get("node.name")))
+        .unwrap_or("Unknown application")
+        .to_owned();
+    let raw_name = non_empty(node_props.get("media.name"))
+        .or_else(|| non_empty(node_props.get("node.description")))
+        .or_else(|| non_empty(node_props.get("node.name")));
+    let app_label = non_empty(node_props.get("application.name"))
+        .or_else(|| client_props.and_then(|c| non_empty(c.get("application.name"))))
+        .or_else(|| non_empty(node_props.get("node.description")))
+        .or_else(|| non_empty(node_props.get("node.name")))
+        .or_else(|| client_props.and_then(|c| non_empty(c.get("application.process.binary"))))
+        .or_else(|| client_props.and_then(|c| non_empty(c.get("application.id"))));
+    let name = match raw_name {
+        Some(raw) if !is_generic_stream_name(raw) => raw.to_owned(),
+        Some(raw) => app_label.unwrap_or(raw).to_owned(),
+        None => app_label.unwrap_or_default().to_owned(),
+    };
+    Identity {
+        application,
+        name,
+        role: if system_sounds::is_event(node_props) {
+            "event".into()
+        } else {
+            node_props.get("media.role").cloned().unwrap_or_default()
+        },
+        channels,
     }
 }
 fn active_outputs(scene: &Scene, active_sources: &BTreeSet<Id>) -> BTreeSet<String> {

@@ -672,12 +672,16 @@ impl App {
             ui.label(RichText::new("STREAM IDENTITY").small().color(DIM));
             ui.label(&identity.application);
             ui.label(&identity.name);
-            if let Some(stream) = snapshot
+            let matching: Vec<_> = snapshot
                 .observation
                 .streams
                 .iter()
-                .find(|s| s.managed == Some(strip.id))
-            {
+                .filter(|s| s.managed == Some(strip.id))
+                .collect();
+            if matching.len() > 1 {
+                ui.label(format!("{} active streams", matching.len()));
+            }
+            if let Some(stream) = matching.first() {
                 ui.label(format!(
                     "Application input: {:.0}%{}",
                     stream.volume * 100.0,
