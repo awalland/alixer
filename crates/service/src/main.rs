@@ -534,6 +534,11 @@ fn serve_with_catalog(
             }
             write_buf.push(b'\n');
             stream.write_all(&write_buf)?;
+            drop(reply);
+            if write_buf.capacity() > 64 * 1024 {
+                write_buf = Vec::new();
+            }
+            alixer_lv2::trim_heap();
             continue;
         }
         let subscribe = matches!(request.command, Command::Subscribe);

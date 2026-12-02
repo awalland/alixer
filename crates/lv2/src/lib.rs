@@ -229,19 +229,35 @@ fn world_key() -> WorldKey {
     )
 }
 
-fn shared_world(reload: bool) -> Result<Arc<Mutex<World>>> {
+fn shared_world() -> Result<Arc<Mutex<World>>> {
     let key = world_key();
     let cache = SHARED_WORLD.get_or_init(|| Mutex::new(None));
-    if !reload {
-        if let Some((cached_key, world)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            if *cached_key == key {
-                return Ok(world.clone());
-            }
+    if let Some((cached_key, world)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if *cached_key == key {
+            return Ok(world.clone());
         }
     }
     let world = Arc::new(Mutex::new(World::open()?));
     *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, world.clone()));
     Ok(world)
+}
+
+fn invalidate_shared_world() {
+    if let Some(cache) = SHARED_WORLD.get() {
+        *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Ask glibc to return freed arena pages to the OS after large temporary
+/// scans (such as walking hundreds of LV2 manifests/TTLs).
+pub fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        unsafe extern "C" {
+            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+        }
+        malloc_trim(0);
+    }
 }
 
 impl World {
@@ -519,7 +535,7 @@ pub struct Instance {
 }
 impl Instance {
     pub fn new(insert: &Insert, channels: usize, rate: f64, max_frames: usize) -> Result<Self> {
-        let world_arc = shared_world(false)?;
+        let world_arc = shared_world()?;
         let world = world_arc.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let plugin = world.find(&insert.uri)?;
@@ -653,13 +669,19 @@ impl Drop for Instance {
     }
 }
 pub fn catalog() -> Result<Vec<Plugin>> {
-    // Reload so an explicit catalog refresh picks up newly installed plugins.
-    let world = shared_world(true)?;
-    let world = world.lock().unwrap_or_else(|e| e.into_inner());
-    world.plugins()
+    // Scan in a short-lived World so Lilv's lazily-parsed RDF graph for
+    // hundreds of unused plugins is not retained in SHARED_WORLD, while still
+    // invalidating the shared cache so newly installed plugins can be loaded.
+    invalidate_shared_world();
+    let result = {
+        let world = World::open()?;
+        world.plugins()
+    };
+    trim_heap();
+    result
 }
 pub fn validate(insert: &Insert, channels: usize) -> Result<Plugin> {
-    let world = shared_world(false)?;
+    let world = shared_world()?;
     let world = world.lock().unwrap_or_else(|e| e.into_inner());
     let p = unsafe { world.describe(world.find(&insert.uri)?) };
     check_compatible(&p, channels)?;
