@@ -69,19 +69,19 @@ impl Snapshot {
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Reply {
+pub struct Reply<P = Payload> {
     pub version: u32,
     pub id: u64,
     pub revision: u64,
-    pub result: Result<Payload, String>,
+    pub result: Result<P, String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value")]
-pub enum Payload {
+pub enum Payload<C = serde_json::Value> {
     Snapshot(Snapshot),
     Meters(Meters),
     Accepted,
-    Plugins(serde_json::Value),
+    Plugins(C),
 }
 
 pub fn runtime_dir() -> std::path::PathBuf {

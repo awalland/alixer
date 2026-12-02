@@ -125,7 +125,7 @@ fn ui_worker_reconnects_and_refreshes_revision_after_daemon_restart() {
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
             let request: Request = serde_json::from_str(&line).unwrap();
-            let result = if expected_snapshot {
+            let result: Result<Payload, String> = if expected_snapshot {
                 assert!(matches!(request.command, Command::Snapshot));
                 Ok(Payload::Snapshot(Snapshot {
                     scene: Scene { revision, ..Default::default() },

@@ -250,7 +250,7 @@ fn invalidate_shared_world() {
 
 /// Ask glibc to return freed arena pages to the OS after large temporary
 /// scans (such as walking hundreds of LV2 manifests/TTLs).
-pub fn trim_heap() {
+fn trim_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         unsafe extern "C" {
@@ -717,13 +717,11 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    // Invalidate SHARED_WORLD so newly installed plugins discovered during an
+    // explicit catalog refresh can be validated and instantiated immediately.
     invalidate_shared_world();
-    let result = {
-        let world = World::open()?;
-        world.plugins_by_uris(uris)
-    };
-    trim_heap();
-    result
+    let world = World::open()?;
+    world.plugins_by_uris(uris)
 }
 pub fn validate(insert: &Insert, channels: usize) -> Result<Plugin> {
     let world = shared_world()?;

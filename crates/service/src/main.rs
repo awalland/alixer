@@ -514,18 +514,6 @@ fn capture_states(saved: &mut Saved, states: Vec<alixer_audio::PluginState>) {
         }
     }
 }
-#[derive(serde::Serialize)]
-#[serde(tag = "type", content = "value")]
-enum CatalogPayload<T> {
-    Plugins(T),
-}
-#[derive(serde::Serialize)]
-struct CatalogReply<T> {
-    version: u32,
-    id: u64,
-    revision: u64,
-    result: std::result::Result<CatalogPayload<T>, String>,
-}
 fn serve(stream: UnixStream, tx: mpsc::SyncSender<Incoming>, public: Arc<Published>) -> Result<()> {
     serve_with_catalog(stream, tx, public, |public| {
         alixer_lv2::catalog_for_uris(&public.catalog_uris())
@@ -563,10 +551,10 @@ fn serve_with_catalog<T: serde::Serialize>(
                 Err(format!("Unsupported protocol version {}", request.version))
             } else {
                 catalog(&public)
-                    .map(CatalogPayload::Plugins)
+                    .map(Payload::Plugins)
                     .map_err(|e| format!("{e:#}"))
             };
-            let mut reply = CatalogReply {
+            let mut reply: Reply<Payload<T>> = Reply {
                 version: VERSION,
                 id: request.id,
                 revision: public.revision.load(Ordering::Relaxed),
@@ -585,7 +573,6 @@ fn serve_with_catalog<T: serde::Serialize>(
             if write_buf.capacity() > 64 * 1024 {
                 write_buf = Vec::new();
             }
-            alixer_lv2::trim_heap();
             continue;
         }
         let subscribe = matches!(request.command, Command::Subscribe);
