@@ -33,10 +33,10 @@ fn scanning_plugins_does_not_occupy_the_control_loop() {
     let worker_tx = tx.clone();
     let worker_public = public.clone();
     let scan = std::thread::spawn(move || {
-        serve_with_catalog(catalog_server, worker_tx, worker_public, || {
+        serve_with_catalog(catalog_server, worker_tx, worker_public, |_| {
             started_tx.send(()).unwrap();
             release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            Ok(serde_json::json!([]))
+            Ok(Vec::<alixer_lv2::Plugin>::new())
         })
     });
     request(&mut catalog_client, Command::Plugins);

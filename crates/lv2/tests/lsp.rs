@@ -22,6 +22,22 @@ fn lsp_audio_effects_work_with_optional_messaging_ports_disconnected() {
         "{supported} compatible stereo effects out of {} LSP plugins",
         catalog.len()
     );
+    let curated_uris: Vec<String> = [1, 2]
+        .into_iter()
+        .flat_map(|channels| {
+            alixer_core::effects::Effect::ALL
+                .into_iter()
+                .filter_map(move |effect| effect.uri(channels))
+        })
+        .chain(std::iter::once("http://example.invalid/not-installed".into()))
+        .collect();
+    let targeted = alixer_lv2::catalog_for_uris(&curated_uris).unwrap();
+    assert_eq!(targeted.len(), 6, "targeted catalog returns only installed requested URIs");
+    for plugin in &targeted {
+        let full = catalog.iter().find(|p| p.uri == plugin.uri).unwrap();
+        assert_eq!(plugin.name, full.name);
+        assert_eq!(plugin.ports.len(), full.ports.len());
+    }
     for (channels, effect) in [1, 2].into_iter().flat_map(|channels| {
         alixer_core::effects::Effect::ALL
             .into_iter()

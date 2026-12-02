@@ -361,6 +361,36 @@ impl World {
             Ok(result)
         }
     }
+    /// Describe only the requested plugin URIs without triggering Lilv's lazy
+    /// `.ttl` parsing for unrelated bundles. Unknown URIs are skipped.
+    pub fn plugins_by_uris<I, S>(&self, uris: I) -> Result<Vec<Plugin>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        unsafe {
+            let plugins = (self.api.world_get_all_plugins)(self.world);
+            let mut seen = std::collections::BTreeSet::new();
+            let mut result = vec![];
+            for uri in uris {
+                let uri = uri.as_ref();
+                if !seen.insert(uri.to_owned()) {
+                    continue;
+                }
+                let Ok(c_uri) = CString::new(uri) else {
+                    continue;
+                };
+                let node = (self.api.new_uri)(self.world, c_uri.as_ptr());
+                let plugin = (self.api.plugins_get_by_uri)(plugins, node);
+                (self.api.node_free)(node);
+                if !plugin.is_null() {
+                    result.push(self.describe(plugin));
+                }
+            }
+            result.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(result)
+        }
+    }
     unsafe fn find(&self, uri: &str) -> Result<Ptr> {
         unsafe {
             let plugins = (self.api.world_get_all_plugins)(self.world);
@@ -676,6 +706,21 @@ pub fn catalog() -> Result<Vec<Plugin>> {
     let result = {
         let world = World::open()?;
         world.plugins()
+    };
+    trim_heap();
+    result
+}
+/// Scan only the specified LV2 plugin URIs in a short-lived World so unused
+/// plugin bundles never have their `.ttl` files parsed into RAM.
+pub fn catalog_for_uris<I, S>(uris: I) -> Result<Vec<Plugin>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    invalidate_shared_world();
+    let result = {
+        let world = World::open()?;
+        world.plugins_by_uris(uris)
     };
     trim_heap();
     result

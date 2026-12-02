@@ -17,7 +17,7 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -31,10 +31,44 @@ extern "C" fn stop(_: libc::c_int) {
 struct Published {
     revision: AtomicU64,
     metering: Arc<alixer_audio::Metering>,
+    insert_uris: Mutex<BTreeSet<String>>,
 }
 impl Published {
     fn new(revision: u64) -> Self {
-        Self { revision: AtomicU64::new(revision), metering: Arc::default() }
+        Self {
+            revision: AtomicU64::new(revision),
+            metering: Arc::default(),
+            insert_uris: Mutex::new(BTreeSet::new()),
+        }
+    }
+    fn sync_scene(&self, scene: &Scene, force: bool) {
+        let prev = self.revision.swap(scene.revision, Ordering::Relaxed);
+        if !force && prev == scene.revision {
+            return;
+        }
+        let uris: BTreeSet<String> = scene
+            .strips
+            .iter()
+            .flat_map(|s| s.inserts.iter().map(|i| i.uri.clone()))
+            .collect();
+        let mut guard = self.insert_uris.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != uris {
+            *guard = uris;
+        }
+    }
+    fn catalog_uris(&self) -> BTreeSet<String> {
+        let mut uris: BTreeSet<String> = alixer_core::effects::Effect::ALL
+            .into_iter()
+            .flat_map(|effect| [1, 2].into_iter().filter_map(move |ch| effect.uri(ch)))
+            .collect();
+        uris.extend(
+            self.insert_uris
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned(),
+        );
+        uris
     }
 }
 struct Subscription(Arc<alixer_audio::Metering>);
@@ -94,6 +128,7 @@ fn main() -> Result<()> {
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
     let (tx, rx) = mpsc::sync_channel::<Incoming>(32);
     let public = Arc::new(Published::new(saved.scene.revision));
+    public.sync_scene(&saved.scene, true);
     let published = public.clone();
     std::thread::spawn(move || {
         for connection in listener.incoming() {
@@ -387,7 +422,7 @@ fn main() -> Result<()> {
             }
             apply_dirty = false;
         }
-        public.revision.store(saved.scene.revision, Ordering::Relaxed);
+        public.sync_scene(&saved.scene, false);
         // IPC wakes us immediately; audio observations arrive at 10 Hz. Avoid
         // serializing and copying an unchanged scene on a 100 Hz polling loop.
         pending = rx.recv_timeout(Duration::from_millis(100)).ok();
@@ -479,16 +514,28 @@ fn capture_states(saved: &mut Saved, states: Vec<alixer_audio::PluginState>) {
         }
     }
 }
+#[derive(serde::Serialize)]
+#[serde(tag = "type", content = "value")]
+enum CatalogPayload<T> {
+    Plugins(T),
+}
+#[derive(serde::Serialize)]
+struct CatalogReply<T> {
+    version: u32,
+    id: u64,
+    revision: u64,
+    result: std::result::Result<CatalogPayload<T>, String>,
+}
 fn serve(stream: UnixStream, tx: mpsc::SyncSender<Incoming>, public: Arc<Published>) -> Result<()> {
-    serve_with_catalog(stream, tx, public, || {
-        Ok(serde_json::to_value(alixer_lv2::catalog()?)?)
+    serve_with_catalog(stream, tx, public, |public| {
+        alixer_lv2::catalog_for_uris(&public.catalog_uris())
     })
 }
-fn serve_with_catalog(
+fn serve_with_catalog<T: serde::Serialize>(
     mut stream: UnixStream,
     tx: mpsc::SyncSender<Incoming>,
     public: Arc<Published>,
-    catalog: impl Fn() -> Result<serde_json::Value>,
+    catalog: impl Fn(&Published) -> Result<T>,
 ) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -515,11 +562,11 @@ fn serve_with_catalog(
             let result = if request.version != VERSION {
                 Err(format!("Unsupported protocol version {}", request.version))
             } else {
-                catalog()
-                    .map(Payload::Plugins)
+                catalog(&public)
+                    .map(CatalogPayload::Plugins)
                     .map_err(|e| format!("{e:#}"))
             };
-            let mut reply = Reply {
+            let mut reply = CatalogReply {
                 version: VERSION,
                 id: request.id,
                 revision: public.revision.load(Ordering::Relaxed),
